@@ -1,37 +1,29 @@
 from __future__ import annotations
 
 import cmath
-from typing import Any, Iterable, Iterator, Mapping, Sequence
 
-from .base import State
-from .scalar import Scalar
 from ..uri import URI
+from . import scalar
+from .base import State, form_of
+from .scalar import _as_opref
 
 
-class Value(Scalar):
-    __slots__ = ()
-
+class Value(scalar.Scalar):
     __uri__: URI = URI(State, "scalar", "value")
 
-    def __init__(self, value: None | bool | int | float | complex | str | dict[str, "Value"] | list["Value"] = None):
+    def __init__(self, value: object = None):
         super().__init__(value)
 
-    def to_json(self) -> object:
-        from .. import _native
+    def _lower(self, scope):
+        op = self.op
+        return op if op is not None else self._lower_literal(scope)
 
-        return _native.value_to_wire(self)
-
-    @staticmethod
-    def from_json(obj: Any) -> "Value":
-        from .. import _native
-
-        return _native.Codec().value_from_wire(obj)
+    def _lower_literal(self, scope):
+        return self._form
 
 
 def _construct_value(obj: object) -> Value:
     # Native construction is distinct from decoding untyped wire text.
-    if isinstance(obj, Value):
-        return obj
     if obj is None:
         return Null()
     if isinstance(obj, URI):
@@ -46,22 +38,10 @@ def _construct_value(obj: object) -> Value:
         return String(obj)
     if isinstance(obj, bytes):
         return Bytes(obj)
-    if isinstance(obj, dict):
-        return Map(obj)
-    if isinstance(obj, (list, tuple)):
-        return Tuple(obj)
     raise TypeError(f"cannot construct Value from {type(obj).__name__}")
 
 
-def form_of(value: "Value | object") -> object:
-    if isinstance(value, State):
-        return value._form
-    return value
-
-
 class Null(Value):
-    __slots__ = ()
-
     __uri__: URI = URI(Value, "none")
 
     def __init__(self):
@@ -69,9 +49,10 @@ class Null(Value):
 
 
 class Link(Value):
-    __slots__ = ()
-
     __uri__: URI = URI(Value, "link")
+
+    def _lower_literal(self, scope):
+        return scope.link(self._form)
 
     def __init__(self, value: URI | str):
         if not isinstance(value, (URI, str)):
@@ -79,11 +60,10 @@ class Link(Value):
 
         from .. import _native
 
-        super().__init__(_native.ScalarHandle.link(str(value)).link_text())
+        super().__init__(_native._link_text(str(value)))
 
 
 class Bytes(Value):
-    __slots__ = ()
     __uri__: URI = URI(Value, "bytes")
 
     def __init__(self, value: bytes):
@@ -92,151 +72,35 @@ class Bytes(Value):
         super().__init__(value)
 
 
-class String(Value):
-    __slots__ = ("op",)
-
+class String(Value, scalar.String):
     __uri__: URI = URI(Value, "string")
 
     def __init__(self, value: str | object):
-        from ..opref import OpRef as RuntimeOpRef
-        from .scalar import OpRef as StateOpRef, TCRef, tcref_form_of
+        if _as_opref(value) is None and not isinstance(value, str):
+            raise TypeError("expected string value")
 
-        if isinstance(value, TCRef):
-            value = tcref_form_of(value)
-
-        if isinstance(value, (RuntimeOpRef, StateOpRef)):
-            super().__init__(None)
-            object.__setattr__(self, "op", value)
-        else:
-            if not isinstance(value, str):
-                raise TypeError("expected string value")
-            super().__init__(value)
-            object.__setattr__(self, "op", None)
-
-    def render(self, params: dict[str, object] | None = None, **kwargs: object) -> "String":
-        if params is not None and kwargs:
-            raise ValueError("String.render accepts a dict or kwargs, not both")
-
-        from .scalar import OpRef as StateOpRef, TCRef, autobox, form_of, tcref_form_of
-
-        render_params = kwargs if params is None else params
-        if self.op is None and all(_is_literal_render_value(value) for value in render_params.values()):
-            rendered = str(form_of(self))
-            for key, value in render_params.items():
-                rendered = rendered.replace(f"{{{{{key}}}}}", str(value))
-            return String(rendered)
-
-        rendered_scalar = autobox(self)
-        render_fn = getattr(rendered_scalar, "_string_render", None)
-        if not callable(render_fn):
-            raise TypeError("expected string render to produce an op ref")
-
-        rendered_form = form_of(render_fn(render_params))
-        if not isinstance(rendered_form, TCRef):
-            raise TypeError("expected string render to produce an op ref")
-
-        ref_form = tcref_form_of(rendered_form)
-        if not isinstance(ref_form, StateOpRef):
-            raise TypeError("expected string render to produce an op ref")
-
-        return String(ref_form)
+        super().__init__(value)
 
 
-def _is_literal_render_value(value: object) -> bool:
-    return isinstance(value, (str, bool, int, float, URI))
-
-
-def _subject_of_scalar(value: "Value") -> str:
-    from ._ops import subject_of
-
-    return subject_of(value._scalar())
-
-
-class Number(Value):
-    __slots__ = ("op",)
-
+class Number(Value, scalar.Number):
     __uri__: URI = URI(Value, "number")
+
+    def _lower_literal(self, scope):
+        return scope.number(self._form, str(URI(type(self))))
 
     def __init__(self, value: bool | int | float | object):
         op = _as_opref(value)
         if op is not None:
-            super().__init__(None)
-            object.__setattr__(self, "op", op)
+            super().__init__(op)
             return
 
         if not isinstance(value, (bool, int, float)):
             raise TypeError("expected number value")
 
         super().__init__(value)
-        object.__setattr__(self, "op", None)
-
-    def _scalar(self):
-        from .scalar import autobox
-
-        return autobox(self)
-
-    def _binary(self, op_name: str, other: object, literal_op) -> "Number":
-        from .scalar import (
-            PostOpRef,
-            autobox,
-        )
-
-        if self.op is None and isinstance(other, Number) and other.op is None:
-            return Number(literal_op(form_of(self), form_of(other)))
-
-        if self.op is None and isinstance(other, (int, float)) and not isinstance(other, bool):
-            return Number(literal_op(form_of(self), other))
-
-        subject = _subject_of_scalar(self)
-        opref = PostOpRef(f"{subject}/{op_name}", {"r": autobox(other)})
-        return Number(opref)
-
-    @staticmethod
-    def _number_operand(value: object) -> "Number":
-        if isinstance(value, Number):
-            return value
-        return Number(value)
-
-    def add(self, other: object) -> "Number":
-        return self._binary("add", other, lambda l, r: l + r)
-
-    def sub(self, other: object) -> "Number":
-        return self._binary("sub", other, lambda l, r: l - r)
-
-    def mul(self, other: object) -> "Number":
-        return self._binary("mul", other, lambda l, r: l * r)
-
-    def div(self, other: object) -> "Number":
-        return self._binary("div", other, lambda l, r: l / r)
-
-    def __add__(self, other: object) -> "Number":
-        return self.add(other)
-
-    def __radd__(self, other: object) -> "Number":
-        return Number._number_operand(other).add(self)
-
-    def __sub__(self, other: object) -> "Number":
-        return self.sub(other)
-
-    def __rsub__(self, other: object) -> "Number":
-        return Number._number_operand(other).sub(self)
-
-    def __mul__(self, other: object) -> "Number":
-        return self.mul(other)
-
-    def __rmul__(self, other: object) -> "Number":
-        return Number._number_operand(other).mul(self)
-
-    def __truediv__(self, other: object) -> "Number":
-        return self.div(other)
-
-    def __rtruediv__(self, other: object) -> "Number":
-        return Number._number_operand(other).div(self)
 
 
 class Integer(Number):
-    __slots__ = ()
-
     __uri__: URI = URI(Number, "int")
 
     def __init__(self, value: int | object):
@@ -254,8 +118,6 @@ class Integer(Number):
 
 
 class Float(Number):
-    __slots__ = ()
-
     __uri__: URI = URI(Number, "float")
 
     def __init__(self, value: int | float | object):
@@ -273,8 +135,6 @@ class Float(Number):
 
 
 class Complex(Number):
-    __slots__ = ()
-
     __uri__: URI = URI(Number, "complex")
 
     def __init__(self, value: complex | object):
@@ -287,113 +147,37 @@ class Complex(Number):
             raise TypeError("expected complex value")
 
         Value.__init__(self, value)
-        object.__setattr__(self, "op", None)
-
-    @staticmethod
-    def _complex_operand(value: object) -> "Complex":
-        if isinstance(value, Complex):
-            return value
-
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            return Complex(complex(value))
-
-        return Complex(value)
-
-    def _binary_complex(self, op_name: str, other: object, literal_op) -> "Complex":
-        from .scalar import PostOpRef, autobox
-
-        if self.op is None:
-            rhs = Complex._complex_operand(other)
-            if rhs.op is None:
-                left_form = form_of(self)
-                right_form = form_of(rhs)
-                assert isinstance(left_form, complex)
-                assert isinstance(right_form, complex)
-                return Complex(literal_op(left_form, right_form))
-
-        subject = _subject_of_scalar(self)
-        opref = PostOpRef(f"{subject}/{op_name}", {"r": autobox(other)})
-        return Complex(opref)
-
-    def add(self, other: object) -> "Complex":
-        return self._binary_complex("add", other, lambda l, r: l + r)
-
-    def sub(self, other: object) -> "Complex":
-        return self._binary_complex("sub", other, lambda l, r: l - r)
-
-    def mul(self, other: object) -> "Complex":
-        return self._binary_complex("mul", other, lambda l, r: l * r)
-
-    def div(self, other: object) -> "Complex":
-        return self._binary_complex("div", other, lambda l, r: l / r)
-
-    def __add__(self, other: object) -> "Complex":
-        return self.add(other)
-
-    def __radd__(self, other: object) -> "Complex":
-        return Complex._complex_operand(other).add(self)
-
-    def __sub__(self, other: object) -> "Complex":
-        return self.sub(other)
-
-    def __rsub__(self, other: object) -> "Complex":
-        return Complex._complex_operand(other).sub(self)
-
-    def __mul__(self, other: object) -> "Complex":
-        return self.mul(other)
-
-    def __rmul__(self, other: object) -> "Complex":
-        return Complex._complex_operand(other).mul(self)
-
-    def __truediv__(self, other: object) -> "Complex":
-        return self.div(other)
-
-    def __rtruediv__(self, other: object) -> "Complex":
-        return Complex._complex_operand(other).div(self)
 
     def conjugate(self) -> "Complex":
-        from .scalar import PostOpRef
-
         if self.op is None:
             value_form = form_of(self)
             assert isinstance(value_form, complex)
             return Complex(value_form.conjugate())
 
-        subject = _subject_of_scalar(self)
-        return Complex(PostOpRef(f"{subject}/conjugate", {}))
+        return self._post("conjugate", rtype=Complex)
 
     def exp(self) -> "Complex":
-        from .scalar import PostOpRef
-
         if self.op is None:
             value_form = form_of(self)
             assert isinstance(value_form, complex)
             return Complex(cmath.exp(value_form))
 
-        subject = _subject_of_scalar(self)
-        return Complex(PostOpRef(f"{subject}/exp", {}))
+        return self._post("exp", rtype=Complex)
 
     def log(self) -> "Complex":
-        from .scalar import PostOpRef
-
         if self.op is None:
             value_form = form_of(self)
             assert isinstance(value_form, complex)
             return Complex(cmath.log(value_form))
 
-        subject = _subject_of_scalar(self)
-        return Complex(PostOpRef(f"{subject}/log", {}))
+        return self._post("log", rtype=Complex)
 
 
 class I64(Integer):
-    __slots__ = ()
-
     __uri__: URI = URI(Integer, "64")
 
 
 class U64(Integer):
-    __slots__ = ()
-
     __uri__: URI = URI(Number, "uint", "64")
 
     def __init__(self, value: int | object):
@@ -407,131 +191,43 @@ class U64(Integer):
 
 
 class F32(Float):
-    __slots__ = ()
-
     __uri__: URI = URI(Float, "32")
 
 
 class F64(Float):
-    __slots__ = ()
-
     __uri__: URI = URI(Float, "64")
 
 
 class C64(Complex):
-    __slots__ = ()
-
     __uri__: URI = URI(Complex, "32")
 
 
 class C128(Complex):
-    __slots__ = ()
-
     __uri__: URI = URI(Complex, "64")
 
 
-# Bool literals use the canonical Number representation.
-Bool = Number
+class Bool(Number, scalar.Bool):
+    """A Boolean literal or a reference to a Boolean result."""
+
+    __uri__ = URI(Number, "bool")
+
+    def __init__(self, value: object):
+        if not isinstance(value, bool) and _as_opref(value) is None:
+            raise TypeError("expected a boolean value")
+        super().__init__(value)
 
 
-class Map(Value):
-    __slots__ = ("op",)
-
-    __uri__: URI = URI(Value, "map")
-
-    def __init__(self, value: Mapping[str, object] | object):
-        op = _as_opref(value)
-        if op is not None:
-            super().__init__(None)
-            object.__setattr__(self, "op", op)
-            return
-
-        if not isinstance(value, Mapping):
-            raise TypeError("expected map value")
-
-        decoded: dict[str, Value] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise TypeError("expected map key to be a string")
-            decoded[key] = _construct_value(item)
-
-        super().__init__(decoded)
-        object.__setattr__(self, "op", None)
-
-    def __iter__(self) -> Iterator[str]:
-        value_form = form_of(self)
-        if value_form is None:
-            raise TypeError("cannot iterate a deferred Map without execution")
-        assert isinstance(value_form, dict)
-        return iter(value_form)
-
-    def keys(self) -> Iterable[str]:
-        value_form = form_of(self)
-        if value_form is None:
-            raise TypeError("cannot read keys from a deferred Map without execution")
-        assert isinstance(value_form, dict)
-        return value_form.keys()
-
-    def values(self) -> Iterable[Value]:
-        value_form = form_of(self)
-        if value_form is None:
-            raise TypeError("cannot read values from a deferred Map without execution")
-        assert isinstance(value_form, dict)
-        return value_form.values()
-
-    def items(self) -> Iterable[tuple[str, Value]]:
-        value_form = form_of(self)
-        if value_form is None:
-            raise TypeError("cannot read items from a deferred Map without execution")
-        assert isinstance(value_form, dict)
-        return value_form.items()
+# The native Value exports also supply the type hints for declared columns.
+_VALUE_TYPES = (
+    Value, Null, Link, Bool, Bytes, String,
+    Number, Integer, I64, U64, Float, F32, F64, Complex, C64, C128,
+)
 
 
-class Tuple(Value):
-    __slots__ = ("op",)
-
-    __uri__: URI = URI(Value, "tuple")
-
-    def __init__(self, value: Sequence[object] | object):
-        op = _as_opref(value)
-        if op is not None:
-            super().__init__(None)
-            object.__setattr__(self, "op", op)
-            return
-
-        if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
-            raise TypeError("expected tuple value")
-
-        super().__init__([_construct_value(item) for item in value])
-        object.__setattr__(self, "op", None)
-
-    def __iter__(self) -> Iterator[Value]:
-        value_form = form_of(self)
-        if value_form is None:
-            raise TypeError("cannot iterate a deferred Tuple without execution")
-        assert isinstance(value_form, list)
-        return iter(value_form)
-
-    def __len__(self) -> int:
-        value_form = form_of(self)
-        if value_form is None:
-            raise TypeError("cannot get len of a deferred Tuple without execution")
-        assert isinstance(value_form, list)
-        return len(value_form)
-
-    def __getitem__(self, index: int) -> Value:
-        value_form = form_of(self)
-        if value_form is None:
-            raise TypeError("cannot index a deferred Tuple without execution")
-        assert isinstance(value_form, list)
-        return value_form[index]
-
-
-def _as_opref(value: object) -> object | None:
-    from ..opref import OpRef as RuntimeOpRef
-    from .scalar import OpRef as StateOpRef
-
-    if isinstance(value, (RuntimeOpRef, StateOpRef)):
-        return value
-
-    return None
+def _value_type(dtype: URI):
+    for cls in _VALUE_TYPES:
+        if cls.__uri__ == dtype:
+            return cls
+    if dtype == URI(scalar.Tuple[Value]):
+        return scalar.Tuple[Value]
+    return scalar.Symbol

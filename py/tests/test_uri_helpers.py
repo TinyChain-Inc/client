@@ -25,6 +25,21 @@ def test_uri_state_builder():
     assert media.path == "/state/media/images/cats"
 
 
+def test_uri_construction_requires_a_concrete_class_link():
+    class ClassAccessor:
+        def __init__(self, reference):
+            self.reference = reference
+
+        def class_(self):
+            return self.reference
+
+    link = tc.Link("/state/scalar")
+    assert tc.URI(ClassAccessor(link), "reflect").path == "/state/scalar/reflect"
+
+    with pytest.raises(TypeError):
+        tc.URI(ClassAccessor(tc.state.id("class")))
+
+
 def test_uri_healthz_builder():
     assert tc.URI("healthz").path == "/healthz"
 

@@ -31,6 +31,26 @@ class Items(tc.Service):
 write below reach that Chain; returning a read view does not grant write authority.
 See the [selection-write examples](../README.md#mental-model) for Table and Tensor.
 
+A Tensor declaration takes a dtype and shape. Omit the contents when declaring
+a Chain member. Assigning a row into a slice broadcasts it across the selected
+rows. Chain records the bounds and the original row.
+
+```python
+class Weights(tc.Service):
+    publisher = "example-devco"
+    resource_name = "weights"
+    version = "1.0.0"
+    data = tc.chain.Sync(tc.Tensor.dense("u64", [4, 3]))
+
+    @tc.post
+    def update(self, row: tc.Tensor):
+        self.data[-2:, :] = row
+```
+
+With a token authorized for `Weights.class_id()`, install `Weights` and call
+`weights.update(row=tc.Tensor.dense("u64", [3], [2, 4, 6]))`. In an explicit
+graph, `weights.data[-2:, :].write(row)` constructs the same keyed PUT.
+
 For local execution, construct one kernel with explicit storage roots and drain
 it before leaving the context:
 
@@ -47,8 +67,6 @@ with KernelHandle.local(
         items.append(value=[1])
         tc.execute(items.data.insert([2]))
         assert items.count(key=None) == 2
-
-    # Consume or drop any retained native responses and streams before this exit.
 ```
 
 For HTTP execution, use the same definition and calls with an authority:
@@ -66,9 +84,10 @@ with tc.backend(headers=[("authorization", f"Bearer {token.bearer_token}")]):
 
 Run each example against fresh storage. To verify graceful reopening, leave the
 local kernel context or send SIGTERM/SIGINT to the HTTP host and wait for it to
-exit. Consume or drop responses and collection streams before shutdown. Reopen
-with the same storage roots and authority credentials, reconstruct `items`, and
-repeat the count call without repeating the writes; the result remains `2`.
+exit. Leaving the context revokes any idle native responses and iterators.
+Reopen with the same storage roots and authority credentials, reconstruct
+`items`, and repeat the count call without repeating the writes. The result
+remains `2`.
 Preserve the workspace's host-control records.
 
 Execution commits before projection; abandoning a response does not undo its
@@ -83,5 +102,5 @@ with tc.backend(mode="deferred"):
     pending = items.append(value=[3])
 ```
 
-The [Service behavior document](../SERVICE_PARITY.md) describes authoring limits
-and validation. No client API selects commit or rollback.
+See the [Python contributor guide](../CONTRIBUTING.md) for validation.
+Transaction decisions belong to the host.

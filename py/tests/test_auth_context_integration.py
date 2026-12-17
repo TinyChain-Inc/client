@@ -5,6 +5,7 @@ import pathlib
 import pytest
 
 import tinychain as tc
+
 from .support import require_tinychain_local
 
 
@@ -23,7 +24,7 @@ class A(tc.Library):
 
 
 def test_framework_auth_context_available_in_local_and_native_routes(tmp_path: pathlib.Path):
-    _, _ = require_tinychain_local(require_library_definition=True)
+    require_tinychain_local()
 
     secret_key_b64 = tc.auth.generate_actor_secret(ACTOR_ID)
     a = A()

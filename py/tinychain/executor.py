@@ -1,65 +1,23 @@
 from __future__ import annotations
 
 import contextvars
-from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Protocol, cast
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Iterable, Optional, get_origin
 
-from .uri import URI
+from .auth import _header_pairs, _request_headers
+from .opref import OpRef
+from .ref import Ref
+from .uri import URI, uri
 
-_current_executor: contextvars.ContextVar["Executor | None"] = contextvars.ContextVar(
-    "tinychain_executor", default=None
-)
+if TYPE_CHECKING:
+    from tinychain_local import StateHandle
 
-
-def _headers_to_list(headers: Optional[Iterable[tuple[str, str]]]) -> list[tuple[str, str]]:
-    return list(headers) if headers else []
-
-
-class RequestTarget(Protocol):
-    def request(
-        self,
-        method: str,
-        path: object,
-        *,
-        body: object | None = None,
-        headers: Optional[Iterable[tuple[str, str]]] = None,
-    ) -> object:
-        ...
-
-
-def _is_request_target(value: object) -> bool:
-    return callable(getattr(value, "request", None))
-
-
-def _as_request_target(value: object) -> RequestTarget:
     from .host import Host
+    from .state.base import State
 
-    if isinstance(value, str):
-        return Host(value)
-
-    if _is_request_target(value):
-        return cast(RequestTarget, value)
-
-    raise TypeError(
-        "remote execution target must be a host address string or an object with a request(...) method"
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _RemoteRoute:
-    target: RequestTarget
-
-
-def _local_body(value: Any) -> object:
-    from . import _local, _native
-
-    return _local.backend().StateHandle.from_authoring(_native.local_input(value))
-
-
-def _encode_payload(value: Any) -> Any:
-    from . import _native
-
-    return _native.Codec().wire_object(value)
+_executors: contextvars.ContextVar[tuple[Executor, ...]] = contextvars.ContextVar(
+    "tinychain_executors", default=()
+)
 
 
 @dataclass(slots=True)
@@ -68,34 +26,26 @@ class Executor:
     bearer_token: Optional[str] = None
     headers: Optional[Iterable[tuple[str, str]]] = None
     mode: str = "eager"
-    _token: Optional[contextvars.Token["Executor | None"]] = None
+    remote: "Host | None" = field(default=None, repr=False, compare=False, kw_only=True)
+
+    def __post_init__(self):
+        if self.headers:
+            self.headers = _header_pairs((name.lower(), value) for name, value in self.headers)
+        else:
+            self.headers = ()
 
     def __enter__(self) -> "Executor":
-        self._token = _current_executor.set(self)
+        _executors.set((*_executors.get(), self))
         return self
 
     def __exit__(self, _exc_type, _exc, _tb) -> None:
-        if self._token is not None:
-            _current_executor.reset(self._token)
-            self._token = None
+        stack = _executors.get()
+        if not stack or stack[-1] is not self:
+            raise RuntimeError("TinyChain backend scopes must exit in order")
+        _executors.set(stack[:-1])
 
     def is_eager(self) -> bool:
         return self.mode == "eager"
-
-    def _merge_headers(self, extra: Optional[Iterable[tuple[str, str]]]) -> list[tuple[str, str]]:
-        merged = _headers_to_list(self.headers)
-        merged.extend(_headers_to_list(extra))
-        if self.bearer_token and not any(k.lower() == "authorization" for k, _ in merged):
-            merged.append(("authorization", f"Bearer {self.bearer_token}"))
-        return merged
-
-    def _merge_remote_headers(
-        self,
-        extra: Optional[Iterable[tuple[str, str]]],
-    ) -> list[tuple[str, str]]:
-        merged = _headers_to_list(self.headers)
-        merged.extend(_headers_to_list(extra))
-        return merged
 
     def dispatch(
         self,
@@ -104,45 +54,66 @@ class Executor:
         *,
         headers: Optional[Iterable[tuple[str, str]]] = None,
         body: Any = None,
-    ) -> object:
-        from . import _local
-
+    ) -> StateHandle | None:
         if self.kernel is None:
             raise RuntimeError("no local kernel configured for dispatch; set `kernel=` in tc.backend(...)")
 
-        request_body = None if body is None else (_local_body(body) if not hasattr(body, "value") else body)
-        request = _local.kernel_request(method, path, self._merge_headers(headers), request_body)
-        return self.kernel.dispatch(request)
+        fields = _request_headers(headers, self.bearer_token, self.headers)
+        return self.kernel.request(method, path, headers=fields, body=body)
 
-    def execute(self, opref: "object") -> object:
-        return execute(opref, executor=self)
+    def execute(self, opref: OpRef | Ref | State) -> object:
+        """Execute a deferred call using this backend's routing and credentials."""
+        return _execute(opref, self._send)
 
-    def _route_remote(self, path: str) -> _RemoteRoute | None:
-        if "://" in path:
+    def _send(self, method, path, *, body, headers, typed):
+        remote = self._route_remote(path)
+        if remote is not None:
+            # Only the destination Host can supply default credentials.
+            return remote._send(
+                method,
+                path,
+                body=body,
+                headers=headers,
+                typed=typed,
+                defaults=(field for field in self.headers if field[0] != "authorization"),
+            )
+
+        result = self.dispatch(method, path, body=body, headers=headers)
+        return None if result is None else result.value(typed)
+
+    def _route_remote(self, path: str) -> Host | None:
+        if "://" not in path:
+            return None
+
+        if self.remote is None:
             parsed = URI.parse(path)
             authority = parsed.authority()
             assert authority is not None
             origin = f"{parsed.scheme}://{authority}"
-            return _RemoteRoute(target=_as_request_target(origin))
+            from .host import Host
 
-        return None
+            self.remote = Host(origin)
+
+        return self.remote
 
 
 def current() -> "Executor":
-    executor = _current_executor.get()
+    executor = try_current()
     if executor is None:
         raise RuntimeError("no active TinyChain executor (use `with tc.backend(...):`)")
     return executor
 
 
 def try_current() -> "Executor | None":
-    return _current_executor.get()
+    stack = _executors.get()
+    return stack[-1] if stack else None
 
 
 def backend(
     kernel: object | None = None,
     *,
     token: object | None = None,
+    remote: Host | None = None,
     headers: Optional[Iterable[tuple[str, str]]] = None,
     mode: str = "eager",
 ) -> Executor:
@@ -154,111 +125,46 @@ def backend(
     return Executor(
         kernel=kernel,
         bearer_token=bearer_token(token),
+        remote=remote,
         headers=headers,
         mode=mode,
     )
 
 
-def _is_state_handle(obj: object) -> bool:
-    return hasattr(obj, "value")
+def execute(op: OpRef | Ref | State, *, executor: Executor | None = None) -> object:
+    """Execute a deferred call on the supplied or currently active backend."""
+    return (executor or try_current() or Executor()).execute(op)
 
 
-def _as_headers(value: object) -> Optional[Iterable[tuple[str, str]]]:
-    if value is None:
-        return None
-    return value  # type: ignore[return-value]
+def _execute(op: OpRef | Ref | State, send) -> object:
+    from .state import Map, OpRef as NativeOpRef, Tuple, Value
+    from .state.base import State, form_of
 
+    expected = op._operation_result_type() if isinstance(op, State) else None
+    expected = get_origin(expected) or expected
+    request = form_of(op)
+    if isinstance(request, NativeOpRef):
+        required = set()
+        request.requires(required)
+        if required:
+            raise ValueError("cannot execute an unbound symbolic operation")
+        request = OpRef(request.method, request.subject, body=request._argument_form())
+    elif isinstance(request, Ref):
+        request = request.op
+    if not isinstance(request, OpRef):
+        raise TypeError(f"expected OpRef or Ref, got {type(request).__name__}")
 
-def _encode_body(body: Any) -> "object":
-    if body is None or _is_state_handle(body):
-        return body
+    if request.path.startswith("$"):
+        raise ValueError("cannot execute an unbound symbolic operation")
 
-    if isinstance(body, (bytes, bytearray)):
-        from . import _local
-
-        return _local.state_handle(bytes(body))
-
-    return _local_body(body)
-
-
-def _kernel_dispatch(kernel: object, method: str, path: str, headers, body) -> object:
-    from . import _local
-
-    request = _local.kernel_request(method, path, headers, body)
-    return kernel.dispatch(request)
-
-
-def _default_local_kernel() -> object | None:
-    from . import _local
-
-    if _local.is_available():
-        local_ctor = getattr(_local.kernel_handle(), "local", None)
-        if callable(local_ctor):
-            return local_ctor()
-
-    return None
-
-
-def _default_executor_for_path(path: str) -> Executor:
-    if "://" in path:
-        return Executor()
-
-    kernel = _default_local_kernel()
-    if kernel is None:
-        raise RuntimeError(
-            "no active TinyChain executor and no default local TinyChain host is available; "
-            "install/initialize `tinychain-local` or use `with tc.backend(...)`"
-        )
-    return Executor(kernel=kernel)
-
-
-def execute(opref: "object", *, executor: "Executor | None" = None) -> object:
-    from .opref import DeleteOpRef, GetOpRef, OpRef, PostOpRef, PutOpRef
-    from .ref import Ref
-
-    if hasattr(opref, "op"):
-        opref = opref.op
-
-    if not isinstance(opref, OpRef):
-        raise TypeError(f"expected OpRef or Ref, got {type(opref).__name__}")
-
-    path = opref.path
-    exec_ctx = executor or try_current()
-    if exec_ctx is None:
-        exec_ctx = _default_executor_for_path(path)
-
-    headers = exec_ctx._merge_headers(opref.headers)
-    remote_route = exec_ctx._route_remote(path)
-
-    if remote_route is not None:
-        remote_headers = exec_ctx._merge_remote_headers(opref.headers)
-        # Headers already include merged auth and contextual metadata.
-        return remote_route.target.request(
-            opref.method,
-            path,
-            body=opref.body,
-            headers=remote_headers,
-        )
-
-    if exec_ctx.kernel is None:
-        raise RuntimeError(
-            f"no local kernel configured and no remote route matched {path}; set `kernel=` in tc.backend(...) or declare an authority on the Library"
-        )
-
-    if not hasattr(exec_ctx.kernel, "dispatch"):
-        raise NotImplementedError("kernel does not implement dispatch")
-
-    method = opref.method
-    if isinstance(opref, GetOpRef):
-        return _kernel_dispatch(
-            exec_ctx.kernel,
-            method,
-            path,
-            headers,
-            _encode_body(opref.body),
-        )
-
-    if isinstance(opref, (PutOpRef, PostOpRef, DeleteOpRef)):
-        return _kernel_dispatch(exec_ctx.kernel, method, path, headers, _encode_body(opref.body))
-
-    raise TypeError(f"unsupported OpRef type {type(opref).__name__}")
+    typed = expected is not None and issubclass(expected, (Value, Map, Tuple)) and expected._inherits_native_kind()
+    value = send(request.method, request.path, body=request.body, headers=request.headers, typed=typed)
+    if (
+        expected is not None
+        and isinstance(value, State)
+        and expected is not type(value)
+        and issubclass(expected, type(value))
+        and uri(expected) == uri(type(value))
+    ):
+        return expected._from_form(value._form)
+    return value

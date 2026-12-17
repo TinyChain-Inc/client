@@ -6,7 +6,7 @@ from typing import Callable, Iterable
 
 from .state.base import State
 from .state.scalar import IdRef, autobox, form_of
-from .state.scalar.refs import TCRef, _validate_id
+from .state.scalar.refs import After, TCRef, _validate_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,41 +19,41 @@ class Context:
     """A lexical, single-assignment operation-authoring context."""
 
     __slots__ = (
-        "_form",
-        "_names",
+        "_reserved",
         "_bound",
         "_values",
         "_by_identity",
         "_counter",
         "_parent",
-        "_normalize",
+        "_lower_request",
+        "_previous",
     )
 
     def __init__(
         self,
         parent: "Context | None" = None,
-        normalize: Callable[[object], object] | None = None,
+        lower_request: Callable[[object], object] | None = None,
     ) -> None:
-        self._form: list[tuple[str, State]] = []
-        self._names: set[str] = set()
+        self._reserved: set[str] = set()
         self._bound: dict[str, State] = {}
         self._values: dict[str, State] = {}
         self._by_identity: dict[int, tuple[object, str]] = {}
         self._counter = 0
         self._parent = parent
-        self._normalize = (
-            normalize if normalize is not None else (parent._normalize if parent else None)
+        self._lower_request = (
+            lower_request if lower_request is not None else (parent._lower_request if parent else None)
         )
+        self._previous: State | None = None
+
+    def _after_previous(self, value: State) -> State:
+        if self._previous is None:
+            return value
+        return value._with_form(After(self._previous, value))
 
     def _contains_visible(self, name: str) -> bool:
-        return name in self._names or (
+        return name in self._reserved or name in self._values or (
             self._parent is not None and self._parent._contains_visible(name)
         )
-
-    def _visible_names(self) -> set[str]:
-        names = self._parent._visible_names() if self._parent is not None else set()
-        names.update(self._names)
-        return names
 
     def _reserve(self, names: Iterable[str]) -> None:
         """Reserve invocation bindings supplied outside the operation form."""
@@ -63,7 +63,7 @@ class Context:
                 raise ValueError("$self is reserved and cannot be bound")
             if self._contains_visible(name):
                 raise ValueError(f"Context already has a visible binding named {name!r}")
-            self._names.add(name)
+            self._reserved.add(name)
 
     def _bound_identity(self, value: object) -> State | None:
         entry = self._by_identity.get(id(value))
@@ -84,13 +84,9 @@ class Context:
         if self._bound_identity(value) is not None:
             raise ValueError("cannot explicitly bind one value under two names")
 
-        normalized = self._normalize(value) if self._normalize is not None else value
-        boxed = autobox(normalized)
-        self._names.add(name)
-        self._form.append((name, boxed))
+        boxed = self._after_previous(autobox(value))
 
-        cls = type(boxed) if isinstance(boxed, State) else State
-        bound = cls(IdRef(name))
+        bound = boxed._with_form(IdRef(name))
         self._bound[name] = bound
         self._values[name] = boxed
         # Retain the source object so a recycled CPython object ID cannot resolve
@@ -114,6 +110,19 @@ class Context:
             owner._counter += 1
             if not self._contains_visible(name):
                 return self.bind(name, value)
+
+    def _bind_ordered(self, value: object, *, prefix: str = "_tmp", name: str | None = None) -> State:
+        bound = self._bound_identity(value)
+        if name is not None:
+            # Nested OpDefs already have named references to this provider.
+            if bound is not None:
+                value = bound._with_form(form_of(bound))
+            self._previous = self.bind(name, value)
+        elif bound is not None:
+            return bound
+        else:
+            self._previous = self.bind_auto(value, prefix=prefix)
+        return self._previous
 
     def __setattr__(self, name: str, value: object) -> None:
         # Public assignment declares a lexical binding; underscore-prefixed
@@ -140,19 +149,21 @@ class Context:
         return value
 
     def result(self, value: object) -> ContextResult:
-        return ContextResult(tuple(self._form), value)
+        if self._previous is not None or self._lower_request is not None:
+            value = self._after_previous(autobox(value))
+        return ContextResult(self.form(), value)
 
     def form(self) -> tuple[tuple[str, State], ...]:
-        return tuple(self._form)
+        return tuple(self._values.items())
 
 
 class _ContextScope:
-    def __init__(self, normalize: Callable[[object], object] | None = None) -> None:
+    def __init__(self, lower_request: Callable[[object], object] | None = None) -> None:
         self._token: contextvars.Token[Context | None] | None = None
-        self._normalize = normalize
+        self._lower_request = lower_request
 
     def __enter__(self) -> Context:
-        context = Context(_current_context.get(), self._normalize)
+        context = Context(_current_context.get(), self._lower_request)
         self._token = _current_context.set(context)
         return context
 
@@ -194,9 +205,9 @@ def _bind_subject(owner: object) -> str | None:
 
 
 def _scoped_context(
-    normalize: Callable[[object], object] | None = None,
+    lower_request: Callable[[object], object] | None = None,
 ) -> _ContextScope:
-    return _ContextScope(normalize)
+    return _ContextScope(lower_request)
 
 
 def scoped_context() -> _ContextScope:

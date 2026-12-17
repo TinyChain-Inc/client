@@ -4,8 +4,9 @@ import ast
 import copy
 import inspect
 import textwrap
+from builtins import slice as _slice
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Callable
 
 
 class AutographError(ValueError):
@@ -108,10 +109,14 @@ class _AutographTransformer(ast.NodeTransformer):
     def __init__(self, params: set[str]) -> None:
         self._params = params
         self._locals: set[str] = set()
-        self._provider_ids: set[str] = set()
         self._temp_counter = 0
 
     def transform(self, fn: ast.FunctionDef) -> ast.FunctionDef:
+        self._source_names = {node.id for node in ast.walk(fn) if isinstance(node, ast.Name)}
+        if any(isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store) for node in ast.walk(fn)):
+            if any(isinstance(stmt, (ast.If, ast.While, ast.For)) for stmt in fn.body):
+                raise AutographControlFlowError("Tensor assignment requires a straight-line route")
+
         fn = ast.FunctionDef(
             name=fn.name,
             args=fn.args,
@@ -147,6 +152,8 @@ class _AutographTransformer(ast.NodeTransformer):
 
             out.extend(self._lower_stmt(stmt))
             i += 1
+        if not isinstance(out[-1], ast.Return):
+            out.append(self._result_return(ast.Constant(value=None)))
         return out
 
     def _autograph_preamble(self) -> list[ast.stmt]:
@@ -199,14 +206,54 @@ class _AutographTransformer(ast.NodeTransformer):
         raise AutographSyntaxError(f"unsupported statement: {type(stmt).__name__}")
 
     def _lower_assign(self, stmt: ast.Assign) -> list[ast.stmt]:
-        if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
-            raise AutographAssignmentError("only single-target assignments are supported")
-        name = stmt.targets[0].id
-        if name not in self._locals:
-            self._check_name_binding(name)
+        if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Subscript):
+            target = stmt.targets[0]
+            write = ast.Call(
+                func=_autograph_helper("_write_tensor_selection"),
+                args=[
+                    self._lower_expr(stmt.value),
+                    self._lower_expr(target.value),
+                    _slice_expression(self._lower_expr(target.slice)),
+                ],
+                keywords=[],
+            )
+            return [self._bind_local(self._temp_name("_write_"), write)]
+
+        names, unpack = _assignment_names(stmt)
+        for name in names:
+            if name not in self._locals:
+                self._check_name_binding(name)
         value = self._lower_expr(stmt.value)
-        self._locals.add(name)
-        return [self._bind_local(name, value)]
+        self._locals.update(names)
+        if not unpack:
+            return [self._bind_local(names[0], value)]
+
+        bindings = self._unpack(names, value, self._name_load)
+        return [self._bind_local(name, expr) for name, expr in bindings]
+
+    def _unpack(
+        self, names: list[str], value: ast.expr, reference: Callable[[str], ast.expr]
+    ) -> list[tuple[str, ast.expr]]:
+        source = self._temp_name("_unpack_")
+        checked = self._temp_name("_unpack_")
+        length = ast.Call(
+            func=_autograph_helper("_check_tuple_length"),
+            args=[reference(source), ast.Constant(value=len(names))],
+            keywords=[],
+        )
+        bindings = [(source, value), (checked, length)]
+        bindings.extend(
+            (
+                name,
+                ast.Subscript(
+                    value=reference(source),
+                    slice=ast.Constant(value=i),
+                    ctx=ast.Load(),
+                ),
+            )
+            for i, name in enumerate(names)
+        )
+        return bindings
 
     def _lower_augassign(self, stmt: ast.AugAssign) -> list[ast.stmt]:
         if not isinstance(stmt.target, ast.Name):
@@ -222,6 +269,9 @@ class _AutographTransformer(ast.NodeTransformer):
 
     def _lower_return(self, stmt: ast.Return) -> ast.Return:
         value = self._lower_expr(stmt.value) if stmt.value is not None else ast.Constant(value=None)
+        return self._result_return(value)
+
+    def _result_return(self, value: ast.expr) -> ast.Return:
         return ast.Return(
             value=ast.Call(
                 func=ast.Attribute(value=ast.Name(id="cxt", ctx=ast.Load()), attr="result", ctx=ast.Load()),
@@ -231,29 +281,17 @@ class _AutographTransformer(ast.NodeTransformer):
         )
 
     def _lower_if(self, stmt: ast.If) -> list[ast.stmt]:
-        const = _eval_const_bool(stmt.test)
-        if const is not None:
-            branch = stmt.body if const else stmt.orelse
-            out: list[ast.stmt] = []
-            for inner in branch:
-                out.extend(self._lower_stmt(inner))
-            return out
-
         if _is_return_branch(stmt.body) and (
             _is_return_branch(stmt.orelse)
             or (len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If))
         ):
-            return [self._lower_if_return(stmt)]
+            return [self._result_return(self._lower_expr(_return_expression(stmt)))]
 
-        then_assigns = self._lower_if_assignments(stmt)
+        allowed = {*self._params, *self._locals}
+        branch = self._lower_if_map(stmt, allowed, allowed)
         temp_name = self._temp_name("_if_map_")
-        out: list[ast.stmt] = [
-            ast.Assign(
-                targets=[ast.Name(id=temp_name, ctx=ast.Store())],
-                value=then_assigns.map_expr,
-            )
-        ]
-        for name in then_assigns.names:
+        out = [self._bind_local(temp_name, branch.map_expr)]
+        for name in branch.names:
             if name not in self._locals:
                 self._check_name_binding(name)
                 self._locals.add(name)
@@ -269,40 +307,9 @@ class _AutographTransformer(ast.NodeTransformer):
             )
         return out
 
-    def _lower_if_return(self, stmt: ast.If) -> ast.Return:
-        allowed = {*self._params, *self._locals}
-        cond = _replace_names(stmt.test, allowed, "_tc_autograph")
-        then_expr = self._lower_if_return_expr(stmt.body[0], allowed)
-        else_expr = self._lower_if_return_orelse(stmt.orelse, allowed)
-        return ast.Return(value=self._capture_locals(self._tc_cond(cond, then_expr, else_expr)))
-
-    def _lower_if_return_expr(self, stmt: ast.stmt, allowed: set[str]) -> ast.expr:
-        if not isinstance(stmt, ast.Return):
-            raise AutographSyntaxError("if return branch must contain a single return statement")
-        return _replace_names(stmt.value, allowed, "_tc_autograph")
-
-    def _lower_if_return_orelse(self, orelse: list[ast.stmt], allowed: set[str]) -> ast.expr:
-        if len(orelse) == 1 and isinstance(orelse[0], ast.If):
-            return self._lower_if_return(orelse[0]).value
-        if len(orelse) == 1 and isinstance(orelse[0], ast.Return):
-            return _replace_names(orelse[0].value, allowed, "_tc_autograph")
-        raise AutographSyntaxError("if return branch must contain a single return statement")
-
-    def _lower_if_assignments(self, stmt: ast.If) -> _IfAssignments:
-        if _contains_disallowed_control(stmt.body):
-            raise AutographControlFlowError("nested control flow is not supported in if branches")
-        if not (len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If)) and _contains_disallowed_control(
-            stmt.orelse
-        ):
-            raise AutographControlFlowError("nested control flow is not supported in if branches")
-
-        allowed = {*self._params, *self._locals}
-        map_expr, names = self._lower_if_map(stmt, allowed, self._locals)
-        return _IfAssignments(map_expr=map_expr, names=names)
-
     def _lower_if_map(
         self, stmt: ast.If, allowed: set[str], captures: set[str]
-    ) -> tuple[ast.expr, list[str]]:
+    ) -> _IfAssignments:
         if _contains_disallowed_control(stmt.body):
             raise AutographControlFlowError("nested control flow is not supported in if branches")
         if not (len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If)) and _contains_disallowed_control(
@@ -310,7 +317,7 @@ class _AutographTransformer(ast.NodeTransformer):
         ):
             raise AutographControlFlowError("nested control flow is not supported in if branches")
 
-        cond_expr = self._capture_locals(_replace_names(stmt.test, allowed, "_tc_autograph"), captures)
+        cond_expr = self._capture_locals(self._lower_expr(stmt.test, allowed), captures)
         then_form, then_names = self._collect_if_branch_form(stmt.body, allowed, captures)
 
         if not stmt.orelse:
@@ -324,22 +331,21 @@ class _AutographTransformer(ast.NodeTransformer):
             else_form = [(name, self._capture_locals(_id_call(name), captures)) for name in then_names]
             else_names = list(then_names)
         elif len(stmt.orelse) == 1 and isinstance(stmt.orelse[0], ast.If):
-            else_map_expr, else_names = self._lower_if_map(stmt.orelse[0], allowed, captures)
-            else_form = self._if_map_to_form(else_map_expr, else_names, allowed)
+            nested = self._lower_if_map(stmt.orelse[0], allowed, captures)
+            else_names = nested.names
+            else_form = self._if_map_to_form(nested, set(allowed))
         else:
             else_form, else_names = self._collect_if_branch_form(stmt.orelse, allowed, captures)
 
         if set(then_names) != set(else_names):
             raise AutographAssignmentError("if branches must assign the same set of names")
 
-        then_op = self._opdef_post(
-            then_form + [(self._temp_name("_result_"), _dict_expr(_id_map(then_names)))]
-        )
-        else_op = self._opdef_post(
-            else_form + [(self._temp_name("_result_"), _dict_expr(_id_map(then_names)))]
-        )
+        then_form.append((self._temp_name("_result_"), _dict_expr(_id_map(then_names))))
+        else_form.append((self._temp_name("_result_"), _dict_expr(_id_map(else_names))))
+        then_op = self._opdef_post(then_form)
+        else_op = self._opdef_post(else_form)
         map_expr = self._tc_cond_op(cond_expr, then_op, else_op)
-        return map_expr, then_names
+        return _IfAssignments(map_expr, then_names)
 
     def _collect_if_branch_form(
         self, stmts: list[ast.stmt], allowed: set[str], captures: set[str]
@@ -352,48 +358,23 @@ class _AutographTransformer(ast.NodeTransformer):
 
         for stmt in stmts:
             if isinstance(stmt, ast.Assign):
-                if len(stmt.targets) != 1:
-                    raise AutographAssignmentError("if assignment branches must contain only simple assignments")
-                target = stmt.targets[0]
-                if isinstance(target, ast.Name):
-                    name = target.id
+                targets, unpack = _assignment_names(stmt)
+                for name in targets:
                     if name in names:
                         raise AutographAssignmentError(f"duplicate assignment to {name} in branch")
-                    expr = self._capture_locals(
-                        _replace_names(stmt.value, bound, "_tc_autograph"), captures - set(names)
-                    )
-                    form.append((name, expr))
-                    names.append(name)
-                    bound.add(name)
-                    continue
-                if isinstance(target, ast.Tuple) and all(isinstance(elt, ast.Name) for elt in target.elts):
-                    temp_name = self._unique_temp_name("_if_tuple_", bound, names)
-                    value_expr = self._capture_locals(
-                        _replace_names(stmt.value, bound, "_tc_autograph"), captures - set(names)
-                    )
-                    form.append((temp_name, value_expr))
-                    bound.add(temp_name)
-                    for index, elt in enumerate(target.elts):
-                        name = elt.id
-                        if name in names:
-                            raise AutographAssignmentError(f"duplicate assignment to {name} in branch")
-                        form.append(
-                            (
-                                name,
-                                ast.Subscript(
-                                    value=_id_call(temp_name),
-                                    slice=ast.Constant(value=index),
-                                    ctx=ast.Load(),
-                                ),
-                            )
-                        )
-                        names.append(name)
-                        bound.add(name)
-                    continue
-                raise AutographAssignmentError("if assignment branches must contain only simple assignments")
+                value = self._capture_locals(
+                    self._lower_expr(stmt.value, bound), captures - set(names)
+                )
+                if unpack:
+                    form.extend(self._unpack(targets, value, _id_call))
+                else:
+                    form.append((targets[0], value))
+                names.extend(targets)
+                bound.update(targets)
+                continue
             if isinstance(stmt, ast.If):
-                map_expr, nested_names = self._lower_if_map(stmt, bound, captures - set(names))
-                form.extend(self._if_map_to_form(map_expr, nested_names, bound, names))
+                nested = self._lower_if_map(stmt, bound, captures - set(names))
+                form.extend(self._if_map_to_form(nested, bound, names))
                 continue
             raise AutographAssignmentError("if assignment branches must contain only assignments or if statements")
 
@@ -401,18 +382,17 @@ class _AutographTransformer(ast.NodeTransformer):
 
     def _if_map_to_form(
         self,
-        map_expr: ast.expr,
-        names: list[str],
+        branch: _IfAssignments,
         bound: set[str],
         assigned: list[str] | None = None,
     ) -> list[tuple[str, ast.expr]]:
         if assigned is None:
             assigned = []
         form: list[tuple[str, ast.expr]] = []
-        temp_name = self._unique_temp_name("_if_map_", bound, assigned)
-        form.append((temp_name, map_expr))
+        temp_name = self._temp_name("_if_map_")
+        form.append((temp_name, branch.map_expr))
         bound.add(temp_name)
-        for name in names:
+        for name in branch.names:
             if name in assigned:
                 raise AutographAssignmentError(f"duplicate assignment to {name} in branch")
             form.append(
@@ -429,83 +409,66 @@ class _AutographTransformer(ast.NodeTransformer):
             bound.add(name)
         return form
 
-    def _unique_temp_name(self, prefix: str, bound: set[str], assigned: list[str]) -> str:
-        name = self._temp_name(prefix)
-        while name in bound or name in assigned:
-            name = self._temp_name(prefix)
-        return name
-
     def _lower_while(self, stmt: ast.While) -> list[ast.stmt]:
         if stmt.orelse:
             raise AutographControlFlowError("while-else is not supported in autograph mode")
         if not stmt.body:
             raise AutographControlFlowError("while body must not be empty")
 
-        const = _eval_const_bool(stmt.test)
-        if const is True:
+        if isinstance(stmt.test, ast.Constant) and stmt.test.value is True:
             raise AutographControlFlowError("while condition is always true")
-        if const is False:
-            return []
 
         assignments: list[ast.Assign] = []
-        body_stmts: list[ast.stmt] = []
         for item in stmt.body:
             if isinstance(item, ast.Assign):
                 if len(item.targets) != 1 or not isinstance(item.targets[0], ast.Name):
                     raise AutographAssignmentError("while body assignment must target a single name")
                 assignments.append(item)
-                body_stmts.append(item)
-                continue
-            if isinstance(item, ast.If):
-                body_stmts.append(item)
-                continue
-            raise AutographControlFlowError("while body must contain only assignments or if statements")
+            elif not isinstance(item, ast.If):
+                raise AutographControlFlowError("while body must contain only assignments or if statements")
 
         state_name = _find_while_state(assignments, self._locals)
         if state_name is None:
             raise AutographAssignmentError("while body must update a previously bound state variable")
-        if not isinstance(body_stmts[-1], ast.Assign) or body_stmts[-1].targets[0].id != state_name:
+        if not isinstance(stmt.body[-1], ast.Assign) or stmt.body[-1].targets[0].id != state_name:
             raise AutographAssignmentError("while state update must be the final statement in the loop body")
 
         next_state_name = self._temp_name(f"{state_name}_next_")
-
-        cond_expr = _replace_names(stmt.test, {state_name}, "_tc_autograph")
+        allowed = self._params | self._locals
+        captures = allowed - {state_name}
+        state_ref = {
+            state_name: ast.Call(
+                func=_autograph_helper("_loop_state"), args=[self._name_load(state_name)], keywords=[]
+            )
+        }
+        cond_expr = self._capture_locals(self._lower_expr(stmt.test, allowed), captures)
+        cond_expr = _replace_local_refs(cond_expr, state_ref)
         cond_op = self._opdef_post([(self._temp_name("_result_"), cond_expr)])
 
         temp_names: set[str] = set()
         step_form: list[tuple[str, ast.expr]] = []
-        for item in body_stmts:
+        for item in stmt.body:
             if isinstance(item, ast.Assign):
                 name = item.targets[0].id
-                if name != state_name:
-                    if name in temp_names:
-                        raise AutographAssignmentError(f"duplicate assignment to {name} in while body")
-                    if name in _RESERVED_NAMES:
-                        raise AutographNameError(f"namespace collision: {name}")
-                    expr = _replace_names(item.value, {state_name, *temp_names}, "_tc_autograph")
-                    temp_names.add(name)
-                    step_form.append((name, expr))
-                    continue
+                expr = self._lower_expr(item.value, allowed | temp_names)
+                assigns = [(next_state_name if name == state_name else name, expr)]
+            else:
+                assigns = self._lower_loop_if_assignments(item, allowed | temp_names)
 
-                expr = _replace_names(item.value, {state_name, *temp_names}, "_tc_autograph")
-                step_form.append((next_state_name, expr))
-                temp_names.add(next_state_name)
-                continue
+            for name, expr in assigns:
+                if name == state_name:
+                    raise AutographAssignmentError("while body may not assign state inside a conditional")
+                if name in temp_names:
+                    raise AutographAssignmentError(f"duplicate assignment to {name} in while body")
+                if name in _RESERVED_NAMES or name in captures:
+                    raise AutographNameError(f"namespace collision: {name}")
+                temp_names.add(name)
+                step_form.append((name, expr))
 
-            if isinstance(item, ast.If):
-                assigns = self._lower_while_if_assignments(item, {state_name, *temp_names})
-                for name, expr in assigns:
-                    if name == state_name:
-                        raise AutographAssignmentError("while body may not assign state inside a conditional")
-                    if name in temp_names:
-                        raise AutographAssignmentError(f"duplicate assignment to {name} in while body")
-                    if name in _RESERVED_NAMES:
-                        raise AutographNameError(f"namespace collision: {name}")
-                    temp_names.add(name)
-                    step_form.append((name, expr))
-
-        step_form.append((self._temp_name("_result_"), _id_call(next_state_name)))
-        step_op = self._opdef_post(step_form)
+        step_op = self._opdef_post([
+            (name, _replace_local_refs(self._capture_locals(expr, captures), state_ref))
+            for name, expr in step_form
+        ])
         while_call = ast.Call(
             func=ast.Attribute(
                 value=ast.Attribute(value=ast.Name(id="_tc_autograph", ctx=ast.Load()), attr="state", ctx=ast.Load()),
@@ -526,31 +489,13 @@ class _AutographTransformer(ast.NodeTransformer):
         self._check_name_binding(item_name)
 
         items_expr = self._lower_expr(stmt.iter)
-
-        form_items, last_name = self._lower_for_body(stmt.body, item_name)
-        if last_name is None:
-            raise AutographAssignmentError("for loop body must assign at least one name")
-
-        form_items.append((self._temp_name("_result_"), _id_call(last_name)))
-        op_def = self._opdef_post(form_items)
-
+        op = self._opdef_post(self._lower_for_body(stmt.body, item_name))
+        op = _replace_local_refs(op, {item_name: self._name_load(item_name)})
         for_each_call = ast.Call(
-            func=ast.Attribute(
-                value=ast.Attribute(
-                    value=ast.Name(id="_tc_autograph", ctx=ast.Load()),
-                    attr="state",
-                    ctx=ast.Load(),
-                ),
-                attr="for_each",
-                ctx=ast.Load(),
-            ),
-            args=[items_expr],
-            keywords=[
-                ast.keyword(arg="item_name", value=ast.Constant(value=item_name)),
-                ast.keyword(arg="op", value=op_def),
-            ],
+            func=_autograph_helper("_for_each"),
+            args=[items_expr, ast.Constant(value=item_name), _lambda(item_name, op)],
+            keywords=[],
         )
-
         tmp_name = self._temp_name("_tmp_for_each")
         return [self._bind_local(tmp_name, self._capture_locals(for_each_call))]
 
@@ -562,31 +507,49 @@ class _AutographTransformer(ast.NodeTransformer):
         if name in self._locals:
             raise AutographNameError(f"duplicate assignment to {name}")
 
-    def _lower_expr(self, expr: ast.expr) -> ast.expr:
-        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+    def _lower_expr(self, expr: ast.expr, bindings: set[str] | None = None) -> ast.expr:
+        self._bindings = bindings
+        return self.visit(expr)
+
+    def visit_Name(self, node: ast.Name):
+        if self._bindings is not None:
+            if node.id in self._bindings:
+                return _id_call(node.id)
+        elif node.id in self._params or node.id in self._locals:
+            return node
+        if node.id == "self" or node.id in _ALLOWED_GLOBALS:
+            return node
+        raise AutographNameError(f"unsupported name {node.id} in autograph expression")
+
+    def visit_Call(self, node):
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "len"
+            and len(node.args) == 1
+            and not node.keywords
+        ):
+            return ast.Call(
+                func=ast.Attribute(value=self.visit(node.args[0]), attr="len", ctx=ast.Load()),
+                args=[],
+                keywords=[],
+            )
+        return self.generic_visit(node)
+
+    def visit_IfExp(self, node):
+        return self._tc_cond(self.visit(node.test), self.visit(node.body), self.visit(node.orelse))
+
+    def generic_visit(self, node):
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             raise AutographSyntaxError("comprehensions are not supported in autograph mode")
-        if isinstance(expr, (ast.Await, ast.Yield, ast.YieldFrom)):
+        if isinstance(node, (ast.Await, ast.Yield, ast.YieldFrom)):
             raise AutographSyntaxError("async/yield expressions are not supported in autograph mode")
-        expr = _rewrite_len_calls(expr)
-        allowed = {*self._params, *self._locals, "self", *_ALLOWED_GLOBALS}
-        _validate_load_names(expr, allowed, context="autograph expression")
-        return self._lower_names(expr)
-
-    def _lower_names(self, expr: ast.expr) -> ast.expr:
-        class _NameRewriter(ast.NodeTransformer):
-            def __init__(self, outer: _AutographTransformer) -> None:
-                self._outer = outer
-
-            def visit_Name(self, node: ast.Name) -> ast.AST:
-                if isinstance(node.ctx, ast.Load) and node.id in self._outer._locals:
-                    return ast.Name(id=node.id, ctx=ast.Load())
-                return node
-
-        return _NameRewriter(self).visit(expr)
+        if isinstance(node, (ast.BoolOp, ast.Not, ast.Is, ast.IsNot, ast.In, ast.NotIn)) or (
+            isinstance(node, ast.Compare) and len(node.ops) > 1
+        ):
+            raise AutographControlFlowError("unsupported Python truth test; use a conditional expression")
+        return super().generic_visit(node)
 
     def _name_load(self, name: str) -> ast.expr:
-        if name in self._locals:
-            return ast.Name(id=name, ctx=ast.Load())
         return ast.Name(id=name, ctx=ast.Load())
 
     def _bind_local(self, name: str, value: ast.expr) -> ast.Assign:
@@ -595,7 +558,7 @@ class _AutographTransformer(ast.NodeTransformer):
             value=ast.Call(
                 func=ast.Attribute(
                     value=ast.Name(id="cxt", ctx=ast.Load()),
-                    attr="bind_auto",
+                    attr="_bind_ordered",
                     ctx=ast.Load(),
                 ),
                 args=[value],
@@ -609,6 +572,12 @@ class _AutographTransformer(ast.NodeTransformer):
         return self._tc_cond_op(cond, then_op, else_op)
 
     def _tc_cond_op(self, cond: ast.expr, then_op: ast.expr, else_op: ast.expr) -> ast.expr:
+        if isinstance(cond, ast.Constant) and isinstance(cond.value, bool):
+            cond = ast.Call(
+                func=ast.Attribute(value=self._name_load("_tc_cxt"), attr="bind_auto", ctx=ast.Load()),
+                args=[cond],
+                keywords=[],
+            )
         return ast.Call(
             func=ast.Attribute(
                 value=ast.Attribute(value=ast.Name(id="_tc_autograph", ctx=ast.Load()), attr="state", ctx=ast.Load()),
@@ -621,14 +590,13 @@ class _AutographTransformer(ast.NodeTransformer):
 
     def _lower_for_body(
         self, body: list[ast.stmt], item_name: str
-    ) -> tuple[list[tuple[str, ast.expr]], str | None]:
+    ) -> list[tuple[str, ast.expr]]:
         if not body:
             raise AutographAssignmentError("for loop body must not be empty")
 
         temp_names: list[str] = []
         form_items: list[tuple[str, ast.expr]] = []
-        last_name: str | None = None
-        allowed = {item_name, *self._locals}
+        allowed = {item_name, *self._params, *self._locals}
 
         for stmt in body:
             if isinstance(stmt, ast.Assign):
@@ -641,14 +609,13 @@ class _AutographTransformer(ast.NodeTransformer):
                     raise AutographAssignmentError(f"duplicate assignment to {name} in for body")
                 if name in self._locals or name in self._params or name in _RESERVED_NAMES:
                     raise AutographNameError(f"namespace collision: {name}")
-                expr = _replace_names(stmt.value, allowed | set(temp_names), "_tc_autograph")
+                expr = self._lower_expr(stmt.value, allowed | set(temp_names))
                 temp_names.append(name)
                 form_items.append((name, expr))
-                last_name = name
                 continue
 
             if isinstance(stmt, ast.If):
-                assigns = self._lower_while_if_assignments(stmt, allowed | set(temp_names))
+                assigns = self._lower_loop_if_assignments(stmt, allowed | set(temp_names))
                 for name, expr in assigns:
                     if name == item_name:
                         raise AutographAssignmentError("for loop body must not assign to the loop item")
@@ -658,63 +625,109 @@ class _AutographTransformer(ast.NodeTransformer):
                         raise AutographNameError(f"namespace collision: {name}")
                     temp_names.append(name)
                     form_items.append((name, expr))
-                    last_name = name
                 continue
 
             raise AutographControlFlowError("for loop body must contain only assignments or if statements")
 
-        return form_items, last_name
+        return form_items
 
     def _temp_name(self, prefix: str) -> str:
         name = f"{prefix}{self._temp_counter}"
         self._temp_counter += 1
-        if name in self._locals or name in self._params or name in _RESERVED_NAMES:
+        if name in self._source_names or name in self._params or name in _RESERVED_NAMES:
             return self._temp_name(prefix)
         return name
 
     def _opdef_post(self, items: list[tuple[str, ast.expr]]) -> ast.Call:
         # Python reassignment is converted to immutable SSA providers before
         # these generated names become TinyChain IR.
-        rename: dict[str, str] = {}
-        for name, _ in items:
-            if name in rename:
+        replacements: dict[str, ast.expr] = {}
+        rewritten = []
+        for name, expr in items:
+            if name in replacements:
                 raise AutographAssignmentError(f"duplicate provider {name} in operation")
-            actual = name
-            while actual in self._provider_ids:
-                actual = self._temp_name(f"_{name}_")
-            rename[name] = actual
-            self._provider_ids.add(actual)
-
-        replacements = {name: _id_call(actual) for name, actual in rename.items()}
-        rewritten = [(rename[name], _replace_local_refs(expr, replacements)) for name, expr in items]
+            actual = self._temp_name(f"_{name}_") if name in self._source_names else name
+            rewritten.append((actual, _replace_local_refs(expr, replacements)))
+            replacements[name] = ast.Attribute(value=self._name_load("_tc_cxt"), attr=actual, ctx=ast.Load())
         return _opdef_post(rewritten)
 
     def _capture_locals(self, expr: ast.expr, names: set[str] | None = None) -> ast.expr:
         # Capture the actual SSA references held by Python locals. Nested
         # operation providers retain their own lexical names.
-        names = self._locals if names is None else names
+        names = self._locals | self._params if names is None else names
         replacements = {name: ast.Name(id=name, ctx=ast.Load()) for name in names}
         return _replace_local_refs(expr, replacements)
 
-    def _lower_while_if_assignments(
+    def _lower_loop_if_assignments(
         self, stmt: ast.If, allowed: set[str]
     ) -> list[tuple[str, ast.expr]]:
-        map_expr, names = self._lower_if_map(stmt, allowed, set())
-        bound = set(allowed)
-        return self._if_map_to_form(map_expr, names, bound)
+        branch = self._lower_if_map(stmt, allowed, set())
+        return self._if_map_to_form(branch, set(allowed))
 
 
-def _eval_const_bool(expr: ast.expr) -> bool | None:
-    try:
-        value = ast.literal_eval(expr)
-    except (TypeError, ValueError, SyntaxError):
-        return None
-    return value if isinstance(value, bool) else None
+def _assignment_names(stmt: ast.Assign) -> tuple[list[str], bool]:
+    if len(stmt.targets) != 1:
+        raise AutographAssignmentError("only single-target assignments are supported")
+
+    target = stmt.targets[0]
+    if isinstance(target, ast.Name):
+        return [target.id], False
+    if not isinstance(target, (ast.Tuple, ast.List)) or any(
+        not isinstance(item, ast.Name) for item in target.elts
+    ):
+        raise AutographAssignmentError("assignment requires a name or a flat tuple or list of names")
+
+    names = [item.id for item in target.elts]
+    if len(set(names)) != len(names):
+        raise AutographAssignmentError("unpacking requires distinct destination names")
+    return names, True
 
 
-def _is_return_branch(stmts: Iterable[ast.stmt]) -> bool:
-    items = list(stmts)
-    return len(items) == 1 and isinstance(items[0], ast.Return)
+def _slice_expression(node: ast.expr) -> ast.expr:
+    if isinstance(node, ast.Slice):
+        fields = (node.lower, node.upper, node.step)
+        return ast.Call(
+            func=_autograph_helper("_slice"),
+            args=[field if field is not None else ast.Constant(value=None) for field in fields],
+            keywords=[],
+        )
+    if isinstance(node, ast.Tuple):
+        return ast.Tuple(elts=[_slice_expression(axis) for axis in node.elts], ctx=ast.Load())
+    return node
+
+
+def _write_tensor_selection(value, tensor, bounds):
+    from .collection.tensor import Tensor
+
+    if not isinstance(tensor, Tensor):
+        raise AutographAssignmentError("indexed assignment requires a Tensor")
+    return tensor._write_selection(bounds, value)
+
+
+def _autograph_helper(name: str) -> ast.Attribute:
+    return ast.Attribute(
+        value=ast.Attribute(value=ast.Name(id="_tc_autograph", ctx=ast.Load()), attr="_autograph", ctx=ast.Load()),
+        attr=name,
+        ctx=ast.Load(),
+    )
+
+
+def _check_tuple_length(value, expected: int):
+    from .state.scalar import Number
+
+    return value._post("len", {"expected": expected}, rtype=Number)
+
+
+def _is_return_branch(stmts: list[ast.stmt]) -> bool:
+    return len(stmts) == 1 and isinstance(stmts[0], ast.Return)
+
+
+def _return_expression(stmt: ast.stmt) -> ast.expr:
+    if isinstance(stmt, ast.Return):
+        return stmt.value if stmt.value is not None else ast.Constant(value=None)
+    if isinstance(stmt, ast.If) and _is_return_branch(stmt.body) and len(stmt.orelse) == 1:
+        return ast.IfExp(stmt.test, _return_expression(stmt.body[0]), _return_expression(stmt.orelse[0]))
+    raise AutographSyntaxError("if return branch must contain a single return statement")
 
 
 def _contains_disallowed_control(stmts: list[ast.stmt]) -> bool:
@@ -725,52 +738,6 @@ def _contains_disallowed_control(stmts: list[ast.stmt]) -> bool:
             if _contains_disallowed_control(stmt.body) or _contains_disallowed_control(stmt.orelse):
                 return True
     return False
-
-
-def _validate_load_names(expr: ast.expr, allowed: set[str], *, context: str) -> None:
-    class _LoadNameValidator(ast.NodeVisitor):
-        def visit_Name(self, node: ast.Name) -> None:
-            if isinstance(node.ctx, ast.Load) and node.id not in allowed:
-                raise AutographNameError(f"unsupported name {node.id} in {context}")
-            self.generic_visit(node)
-
-    _LoadNameValidator().visit(expr)
-
-
-def _replace_names(expr: ast.expr, allowed: set[str], tc_name: str) -> ast.expr:
-    expr = _rewrite_len_calls(expr)
-
-    class _NameRewriter(ast.NodeTransformer):
-        def visit_Name(self, node: ast.Name) -> ast.AST:
-            if isinstance(node.ctx, ast.Load) and node.id in allowed:
-                return _id_call(node.id)
-            if isinstance(node.ctx, ast.Load):
-                if node.id in _ALLOWED_GLOBALS:
-                    return node
-                raise AutographNameError(f"unsupported name {node.id} in while expression")
-            return node
-
-    return _NameRewriter().visit(expr)
-
-
-def _rewrite_len_calls(expr: ast.expr) -> ast.expr:
-    class _LenRewriter(ast.NodeTransformer):
-        def visit_Call(self, node: ast.Call) -> ast.AST:
-            if (
-                isinstance(node.func, ast.Name)
-                and node.func.id == "len"
-                and len(node.args) == 1
-                and not node.keywords
-            ):
-                arg = self.visit(node.args[0])
-                return ast.Call(
-                    func=ast.Attribute(value=arg, attr="len", ctx=ast.Load()),
-                    args=[],
-                    keywords=[],
-                )
-            return self.generic_visit(node)
-
-    return _LenRewriter().visit(expr)
 
 
 def _dict_expr(items: dict[str, ast.expr]) -> ast.Dict:
@@ -799,43 +766,18 @@ def _id_call(name: str) -> ast.Call:
 
 
 def _replace_local_refs(expr: ast.expr, replacements: dict[str, ast.expr]) -> ast.expr:
-    """Replace references while preserving nested lexical providers."""
+    """Resolve generated source-name references. Bound providers already have unique names."""
 
     class _LocalRefRenamer(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
-            if isinstance(node.func, ast.Attribute) and node.func.attr == "_autograph_opdef_post":
-                if node.args and isinstance(node.args[0], ast.List):
-                    nested_names = {
-                        item.body.elts[0].value
-                        for item in node.args[0].elts
-                        if isinstance(item, ast.Lambda)
-                        and isinstance(item.body, ast.Tuple)
-                        and len(item.body.elts) == 2
-                        and isinstance(item.body.elts[0], ast.Constant)
-                        and isinstance(item.body.elts[0].value, str)
-                    }
-                    captured = {
-                        name: actual
-                        for name, actual in replacements.items()
-                        if name not in nested_names
-                    }
-                    if captured:
-                        for item in node.args[0].elts:
-                            if (
-                                isinstance(item, ast.Lambda)
-                                and isinstance(item.body, ast.Tuple)
-                                and len(item.body.elts) == 2
-                            ):
-                                item.body.elts[1] = _replace_local_refs(
-                                    item.body.elts[1], captured
-                                )
-                return node
-
             node = self.generic_visit(node)
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
                 and node.func.attr == "id"
+                and isinstance(node.func.value, ast.Attribute)
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id == "_tc_autograph"
                 and len(node.args) == 1
                 and isinstance(node.args[0], ast.Constant)
                 and isinstance(node.args[0].value, str)
@@ -847,30 +789,35 @@ def _replace_local_refs(expr: ast.expr, replacements: dict[str, ast.expr]) -> as
     return _LocalRefRenamer().visit(expr)
 
 
+def _lambda(name: str, body: ast.expr) -> ast.Lambda:
+    return ast.Lambda(
+        args=ast.arguments(posonlyargs=[], args=[ast.arg(arg=name)], kwonlyargs=[], kw_defaults=[], defaults=[]),
+        body=body,
+    )
+
+
+def _loop_state(initial):
+    from .state import scalar_for_hint
+
+    return scalar_for_hint("state", initial._operation_result_type())
+
+
+def _for_each(items, name, build_op):
+    from .state import autobox, for_each, scalar_for_hint
+    from .state.scalar import Symbol
+
+    items = autobox(items)
+    hint = getattr(items, "_iteration_type", Symbol)
+    return for_each(items, item_name=name, op=build_op(scalar_for_hint(name, hint)))
+
+
 def _opdef_post(items: list[tuple[str, ast.expr]]) -> ast.Call:
-    item_lambdas: list[ast.expr] = []
-    for name, expr in items:
-        item_lambdas.append(
-            ast.Lambda(
-                args=ast.arguments(
-                    posonlyargs=[],
-                    args=[ast.arg(arg="_tc_cxt")],
-                    kwonlyargs=[],
-                    kw_defaults=[],
-                    defaults=[],
-                ),
-                body=ast.Tuple(
-                    elts=[ast.Constant(value=name), expr],
-                    ctx=ast.Load(),
-                ),
-            )
-        )
+    item_lambdas = [
+        _lambda("_tc_cxt", ast.Tuple(elts=[ast.Constant(value=name), expr], ctx=ast.Load()))
+        for name, expr in items
+    ]
     return ast.Call(
-        func=ast.Attribute(
-            value=ast.Attribute(value=ast.Name(id="_tc_autograph", ctx=ast.Load()), attr="_autograph", ctx=ast.Load()),
-            attr="_autograph_opdef_post",
-            ctx=ast.Load(),
-        ),
+        func=_autograph_helper("_autograph_opdef_post"),
         args=[ast.List(elts=item_lambdas, ctx=ast.Load())],
         keywords=[],
     )
@@ -878,21 +825,13 @@ def _opdef_post(items: list[tuple[str, ast.expr]]) -> ast.Call:
 
 def _autograph_opdef_post(item_fns):
     from .context import scoped_context
-    from .state import OpDef
+    from .state import PostOpDef
 
     with scoped_context() as cxt:
-        form: list[tuple[str, object]] = []
-        cursor = 0
         for item_fn in item_fns:
             name, value = item_fn(cxt)
-            ctx_form = list(cxt.form())
-            if len(ctx_form) > cursor:
-                form.extend(ctx_form[cursor:])
-                cursor = len(ctx_form)
-            form.append((name, value))
-        from .state import PostOpDef
-
-        return PostOpDef(form)
+            cxt._bind_ordered(value, name=name)
+        return PostOpDef(cxt.form())
 
 
 def _find_while_state(assignments: list[ast.Assign], locals_before: set[str]) -> str | None:

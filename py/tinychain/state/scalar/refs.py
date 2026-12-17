@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 from . import Scalar
 from ...uri import URI
+from ..base import State
 
 if TYPE_CHECKING:
     from . import OpDef
@@ -31,12 +32,8 @@ def _validate_id(name: str) -> str:
     return name
 
 
-def _sorted_items(obj: Mapping[str, Any]) -> list[tuple[str, Any]]:
-    return sorted(obj.items(), key=lambda kv: kv[0])
-
-
-def _subject_str(subject: str | URI) -> str:
-    if isinstance(subject, Scalar):
+def _subject_str(subject: str | URI | State) -> str:
+    if isinstance(subject, State):
         from .._ops import subject_of
 
         return subject_of(subject)
@@ -45,6 +42,7 @@ def _subject_str(subject: str | URI) -> str:
 
 class TCRef(Scalar):
     __uri__: URI = URI(Scalar, "ref")
+    __ne__ = object.__ne__
 
     def __init__(self, form: "TCRef | Scalar"):
         if form is self:
@@ -60,27 +58,22 @@ class TCRef(Scalar):
 
         super().__init__(form)
 
+    def _parts(self):
+        from .._ops import _freeze_shape
+
+        # Compare syntax without invoking symbolic operators on the operands.
+        return _freeze_shape(self._form)
+
     def __eq__(self, other: object) -> bool:
-        return isinstance(other, TCRef) and self._form == other._form
+        return type(self) is type(other) and self._parts() == other._parts()
 
     def __hash__(self) -> int:
-        return hash((type(self._form), self._form))
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
+        return hash((type(self), self._parts()))
 
     def requires(self, required: set[str]) -> None:
         from ..._lexical import requires
 
         requires(self, required)
-
-    @staticmethod
-    def from_json(obj: Any) -> "TCRef":
-        from ... import _native
-
-        return _native.Codec().ref_from_wire(obj)
 
 
 class OpRef(TCRef):
@@ -94,8 +87,13 @@ class OpRef(TCRef):
 
     METHOD: str = ""
 
-    def __init__(self):
+    def __init__(self, subject: str | URI, arguments: object):
         super().__init__(self)
+        subject = _subject_str(subject)
+        if not isinstance(subject, str):
+            raise TypeError(f"expected op subject to be str, got {type(subject).__name__}")
+        self._subject = subject
+        self._arguments = arguments
 
     @property
     def method(self) -> str:
@@ -103,158 +101,68 @@ class OpRef(TCRef):
 
     @property
     def subject(self) -> str:
-        raise NotImplementedError()
-
-    @property
-    def args(self) -> object:
-        raise NotImplementedError()
+        return self._subject
 
     __eq__ = object.__eq__
     __hash__ = object.__hash__
 
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
-
-    def requires(self, required: set[str]) -> None:
-        from ..._lexical import requires
-
-        requires(self, required)
-
     def _argument_form(self) -> object:
-        if isinstance(self, (GetOpRef, DeleteOpRef)):
-            return self._key
-        if isinstance(self, PutOpRef):
-            return (self._key, self._value)
-        if isinstance(self, PostOpRef):
-            return self._params
-        raise TypeError(f"unsupported OpRef type {type(self).__name__}")
-
-    @staticmethod
-    def from_json(obj: Any) -> "OpRef":
-        from ... import _native
-
-        value = _native.Codec().ref_from_wire(obj)
-        if not isinstance(value, OpRef):
-            raise TypeError("expected an operation reference")
-        return value
+        return self._arguments
 
 
 class GetOpRef(OpRef):
+    def _lower(self, scope):
+        return scope.get(self.subject, self._arguments)
+
     METHOD = "GET"
 
     def __init__(self, subject: str | URI, key: "Scalar | Value | object" = None):
         from . import autobox
 
-        super().__init__()
-        subject = _subject_str(subject)
-        if not isinstance(subject, str):
-            raise TypeError(f"expected op subject to be str, got {type(subject).__name__}")
-        self._subject = subject
-        self._key = autobox(key)
-
-    @property
-    def subject(self) -> str:
-        return self._subject
-
-    @property
-    def args(self) -> object:
-        return [self._key.to_json()]
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
+        super().__init__(subject, autobox(key))
 
 
 class PutOpRef(OpRef):
+    def _lower(self, scope):
+        key, value = self._arguments
+        return scope.put(self.subject, key, value)
+
     METHOD = "PUT"
 
     def __init__(self, subject: str | URI, key: "Scalar | Value | object", value: "Scalar | Value | object"):
         from . import autobox
 
-        super().__init__()
-        subject = _subject_str(subject)
-        if not isinstance(subject, str):
-            raise TypeError(f"expected op subject to be str, got {type(subject).__name__}")
-        self._subject = subject
-        self._key = autobox(key)
-        self._value = autobox(value)
-
-    @property
-    def subject(self) -> str:
-        return self._subject
-
-    @property
-    def args(self) -> object:
-        return [self._key.to_json(), self._value.to_json()]
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
+        super().__init__(subject, (autobox(key), autobox(value)))
 
 
 class PostOpRef(OpRef):
+    def _lower(self, scope):
+        return scope.post(self.subject, self._arguments)
+
     METHOD = "POST"
 
     def __init__(self, subject: str | URI, params: Mapping[str, "Scalar | Value | object"]):
         from . import autobox
 
-        super().__init__()
-        encoded: dict[str, Scalar] = {}
-        for key, value in _sorted_items(params):
-            encoded[key] = autobox(value)
-
-        subject = _subject_str(subject)
-        if not isinstance(subject, str):
-            raise TypeError(f"expected op subject to be str, got {type(subject).__name__}")
-        self._subject = subject
-        self._params = encoded
-
-    @property
-    def subject(self) -> str:
-        return self._subject
-
-    @property
-    def args(self) -> object:
-        return {key: value.to_json() for key, value in _sorted_items(self._params)}
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
+        super().__init__(subject, {key: autobox(value) for key, value in sorted(params.items())})
 
 
 class DeleteOpRef(OpRef):
+    def _lower(self, scope):
+        return scope.delete(self.subject, self._arguments)
+
     METHOD = "DELETE"
 
     def __init__(self, subject: str | URI, key: "Scalar | Value | object" = None):
         from . import autobox
 
-        super().__init__()
-        subject = _subject_str(subject)
-        if not isinstance(subject, str):
-            raise TypeError(f"expected op subject to be str, got {type(subject).__name__}")
-        self._subject = subject
-        self._key = autobox(key)
-
-    @property
-    def subject(self) -> str:
-        return self._subject
-
-    @property
-    def args(self) -> object:
-        return self._key.to_json()
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
+        super().__init__(subject, autobox(key))
 
 
 class IdRef(TCRef):
+    def _lower(self, scope):
+        return scope.idref(self.name)
+
     def __init__(self, name: str):
         super().__init__(self)
         self.name = _validate_id(name)
@@ -268,128 +176,69 @@ class IdRef(TCRef):
     def key(self) -> str:
         return f"${self.name}"
 
-    def requires(self, required: set[str]) -> None:
-        from ..._lexical import requires
-
-        requires(self, required)
-
 
 class ControlRef(TCRef):
+    __slots__ = ()
+
     def __init__(self):
         super().__init__(self)
 
+    def _parts(self):
+        from .._ops import _freeze_shape
+
+        return tuple(_freeze_shape(getattr(self, field)) for field in self.__slots__)
+
 
 class After(ControlRef):
+    __slots__ = ("when", "then")
+
+    def _lower(self, scope):
+        return scope.after(self.when, self.then)
+
     def __init__(self, when: "Scalar", then: "Scalar"):
         super().__init__()
         self.when = when
         self.then = then
 
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, After) and self.when == other.when and self.then == other.then
-
-    def __hash__(self) -> int:
-        return hash((self.when, self.then))
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
-
-    def requires(self, required: set[str]) -> None:
-        from ..._lexical import requires
-
-        requires(self, required)
-
 
 class While(ControlRef):
+    __slots__ = ("cond", "op", "state")
+
+    def _lower(self, scope):
+        return scope.while_loop(self.cond, self.op, self.state)
+
     def __init__(self, cond: "Scalar", op: "Scalar", state: "Scalar"):
         super().__init__()
         self.cond = cond
         self.op = op
         self.state = state
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, While)
-            and self.cond == other.cond
-            and self.op == other.op
-            and self.state == other.state
-        )
-
-    def __hash__(self) -> int:
-        return hash((self.cond, self.op, self.state))
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
-
-    def requires(self, required: set[str]) -> None:
-        from ..._lexical import requires
-
-        requires(self, required)
-
 
 class Cond(ControlRef):
+    __slots__ = ("cond", "then", "or_else")
+
+    def _lower(self, scope):
+        return scope.cond(self.cond, self.then, self.or_else)
+
     def __init__(self, cond: "TCRef", then: "Scalar", or_else: "Scalar"):
         super().__init__()
         self.cond = cond
         self.then = then
         self.or_else = or_else
 
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, Cond)
-            and self.cond == other.cond
-            and self.then == other.then
-            and self.or_else == other.or_else
-        )
-
-    def __hash__(self) -> int:
-        return hash((self.cond, self.then, self.or_else))
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
-
-    def requires(self, required: set[str]) -> None:
-        from ..._lexical import requires
-
-        requires(self, required)
-
 
 class ForEach(ControlRef):
+    __slots__ = ("items", "op", "item_name")
+
+    def _lower(self, scope):
+        return scope.for_each(self.items, self.op, self.item_name)
+
     def __init__(self, items: "Scalar", op: "Scalar", item_name: str):
+        from ...collection.tensor import Tensor
+
+        if isinstance(items, Tensor):
+            raise TypeError("cannot iterate a Tensor in for_each")
         super().__init__()
         self.items = items
         self.op = op
         self.item_name = _validate_id(item_name)
-
-    def __eq__(self, other: object) -> bool:
-        return (
-            isinstance(other, ForEach)
-            and self.items == other.items
-            and self.op == other.op
-            and self.item_name == other.item_name
-        )
-
-    def __hash__(self) -> int:
-        return hash((self.items, self.op, self.item_name))
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
-
-    def requires(self, required: set[str]) -> None:
-        from ..._lexical import requires
-
-        requires(self, required)
-
-
-def tcref_form_of(value: "TCRef | object") -> object:
-    if isinstance(value, TCRef):
-        return value._form
-    return value

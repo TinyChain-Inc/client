@@ -23,7 +23,13 @@ from .graph import (
     TransposeOperator,
 )
 from .protocol import AutodiffError
-from .shape import Shape, typespec_ranked_shape, typespec_shape
+from .shape import (
+    Shape,
+    normalize_reduction_axes,
+    reduction_output_shape,
+    typespec_ranked_shape,
+    typespec_shape,
+)
 
 
 @dataclass(frozen=True)
@@ -436,38 +442,6 @@ def _same_dtype_typespec(reference: dict[str, object] | None, shape: Shape) -> d
     return typespec
 
 
-def _normalize_reduction_axes(axes: object, rank: int, route_name: str) -> tuple[int, ...]:
-    if axes is None:
-        raise AutodiffError(
-            "unsupported_reduction",
-            f"{route_name} VJP requires explicit axes; axes=None is not supported yet",
-        )
-    if type(axes) is int:
-        raw_axes = [axes]
-    elif isinstance(axes, Sequence) and not isinstance(axes, (str, bytes)):
-        raw_axes = list(axes)
-    else:
-        raise AutodiffError("malformed_derivative_ir", f"{route_name} axes must be an int or sequence")
-
-    normalized: list[int] = []
-    for axis in raw_axes:
-        if type(axis) is not int:
-            raise AutodiffError("malformed_derivative_ir", f"{route_name} axes must be integers")
-        normalized_axis = axis + rank if axis < 0 else axis
-        if normalized_axis < 0 or normalized_axis >= rank:
-            raise AutodiffError("reduction_shape_mismatch", f"{route_name} axis {axis} is out of bounds for rank {rank}")
-        if normalized_axis in normalized:
-            raise AutodiffError("malformed_derivative_ir", f"{route_name} axes cannot contain duplicates")
-        normalized.append(normalized_axis)
-    return tuple(normalized)
-
-
-def _reduced_shape(input_shape: Shape, axes: tuple[int, ...], keepdims: bool) -> Shape:
-    if keepdims:
-        return tuple(1 if axis in axes else dim for axis, dim in enumerate(input_shape))
-    return tuple(dim for axis, dim in enumerate(input_shape) if axis not in axes)
-
-
 class _ReductionVjpRule:
     operator_type: type[TensorOperator]
     route_name: str
@@ -478,9 +452,12 @@ class _ReductionVjpRule:
         input_id = context.node.input_value_ids[0]
         input_typespec = context.value_typespecs.get(input_id)
         input_shape = typespec_ranked_shape(input_typespec)
-        axes = _normalize_reduction_axes(context.node.op_params.get("axes"), len(input_shape), self.route_name)
+        raw_axes = context.node.op_params.get("axes")
+        if raw_axes is None:
+            raise AutodiffError("unsupported_reduction", f"{self.route_name} VJP requires explicit axes")
+        axes = normalize_reduction_axes(raw_axes, len(input_shape), malformed="malformed_derivative_ir")
         keepdims = bool(context.node.op_params.get("keepdims", False))
-        expected_output_shape = _reduced_shape(input_shape, axes, keepdims)
+        expected_output_shape = reduction_output_shape(input_shape, axes, keepdims)
         output_shape = typespec_ranked_shape(context.node.output_typespec)
         if output_shape != expected_output_shape:
             raise AutodiffError(

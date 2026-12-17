@@ -3,6 +3,9 @@
   "version": "0.17.0",
   "private": true,
   "type": "module",
+  "dependencies": {
+    "@streamparser/json": "0.0.26"
+  },
   "exports": {
     ".": "./src/index.mts"
   }

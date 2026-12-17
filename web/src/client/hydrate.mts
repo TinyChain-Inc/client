@@ -32,7 +32,7 @@ export async function hydrateTinyChainWebDemo() {
   }
 
   const initialState = readInitialState();
-  const tinychainClient = await createTinyChainClientAdapter({
+  const tinychainClient = createTinyChainClientAdapter({
     runtime: "browser",
     endpoint: initialState.tinychain?.endpoint,
   });

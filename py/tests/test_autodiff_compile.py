@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import pytest
-import tinychain as tc
 
+import tinychain as tc
 from tinychain.autodiff import (
     AddOperator,
     AutodiffError,
@@ -15,6 +15,8 @@ from tinychain.autodiff import (
     TransposeOperator,
     compile_derivative_program,
 )
+
+from .support import inspect_ir
 
 
 def _metadata() -> DerivativeMetadata:
@@ -36,8 +38,8 @@ def _program(nodes: list[TensorNodeRecord], outputs: list[str | None]) -> Deriva
     )
 
 
-def _json(program: DerivativeProgram) -> dict[str, object]:
-    return compile_derivative_program(program).opdef.to_json()
+def _ir(program: DerivativeProgram) -> object:
+    return inspect_ir(compile_derivative_program(program).opdef)
 
 
 def test_compile_single_add_program_to_route_ir() -> None:
@@ -58,12 +60,7 @@ def test_compile_single_add_program_to_route_ir() -> None:
 
     assert compiled.params == ("seed", "other")
     assert compiled.results == ("dx",)
-    assert compiled.opdef.to_json() == {
-        "/state/scalar/op/post": [
-            ["dx", {"$seed/add": {"r": {"$other": []}}}],
-            ["result", [{"$dx": []}]],
-        ]
-    }
+    assert inspect_ir(compiled.opdef) == ('POST', (), [('dx', ('POST', '$seed/add', {'r': ('ID', 'other')})), ('result', [('ID', 'dx')])])
 
 
 def test_compile_multi_node_existing_operators_deterministically() -> None:
@@ -93,16 +90,18 @@ def test_compile_multi_node_existing_operators_deterministically() -> None:
     first = _program(nodes, ["mm", "seed"])
     second = _program(list(nodes), ["mm", "seed"])
 
-    assert _json(first) == _json(second)
+    assert _ir(first) == _ir(second)
     assert compile_derivative_program(first).params == ("seed", "weight")
-    assert _json(first) == {
-        "/state/scalar/op/post": [
-            ["bt", {"$seed/broadcast_reduce": {"target_shape": [2, 3]}}],
-            ["tr", {"$bt/transpose": {"permutation": [1, 0]}}],
-            ["mm", {"$tr/matmul": {"r": {"$weight": []}}}],
-            ["result", [{"$mm": []}, {"$seed": []}]],
-        ]
-    }
+    assert _ir(first) == (
+        'POST',
+        (),
+        [
+            ("bt", ("POST", "$seed/broadcast_reduce", {"target_shape": [2, 3]})),
+            ("tr", ("POST", "$bt/transpose", {"permutation": [1, 0]})),
+            ("mm", ("POST", "$tr/matmul", {"r": ("ID", "weight")})),
+            ("result", [("ID", "mm"), ("ID", "seed")]),
+        ],
+    )
 
 
 def test_compile_transpose_accepts_current_perm_metadata() -> None:
@@ -119,12 +118,11 @@ def test_compile_transpose_accepts_current_perm_metadata() -> None:
         ["transposed"],
     )
 
-    assert _json(program) == {
-        "/state/scalar/op/post": [
-            ["transposed", {"$seed/transpose": {"permutation": [1, 0]}}],
-            ["result", [{"$transposed": []}]],
-        ]
-    }
+    assert _ir(program) == (
+        'POST',
+        (),
+        [('transposed', ('POST', '$seed/transpose', {'permutation': [1, 0]})), ('result', [('ID', 'transposed')])],
+    )
 
 
 def test_compile_exports_api_from_autodiff_package() -> None:

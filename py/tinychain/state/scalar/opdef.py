@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Iterator, Sequence
+from typing import TYPE_CHECKING, Iterator, Sequence
 
 from ...uri import URI
-from ..base import State
+from ..base import State, form_of
 
 if TYPE_CHECKING:
     from . import Scalar
@@ -15,12 +15,15 @@ class OpDef:
     METHOD: str = ""
     __uri__: URI = URI(State, "scalar", "op")
 
+    def _lower(self, scope):
+        return scope.opdef(self.method, self._parameters(), self.form)
+
     @property
     def method(self) -> str:
         return type(self).METHOD
 
     @property
-    def form(self) -> tuple[tuple[str, "Scalar"], ...]:
+    def form(self) -> tuple[tuple[str, State], ...]:
         raise NotImplementedError()
 
     def last_id(self) -> str | None:
@@ -46,15 +49,25 @@ class OpDef:
         validate(self)
 
     def walk_scalars(self) -> Iterator["Scalar"]:
-        from . import _iter_scalar_nodes
+        """Visit scalar providers in order, leaving collection contents opaque."""
+        from . import Scalar
 
-        for _, scalar in self.form:
-            yield from _iter_scalar_nodes(scalar)
+        stack = [value for _, value in reversed(self.form)]
+        while stack:
+            node = stack.pop()
+            if not isinstance(node, Scalar):
+                continue
+            yield node
+            form = form_of(node)
+            if isinstance(form, dict):
+                stack.extend(reversed(form.values()))
+            elif isinstance(form, (list, tuple)):
+                stack.extend(reversed(form))
 
     def _reflect(self, subject: str) -> "Scalar":
-        from . import PostOpRef, Scalar
+        from . import Scalar
 
-        return Scalar._from_opref(PostOpRef(subject, {"op": self}))
+        return Scalar._post_ref(subject, {"op": self})
 
     def reflect_form(self) -> "Scalar":
         return self._reflect(str(URI(type(self), "reflect", "form")))
@@ -69,18 +82,6 @@ class OpDef:
         from . import Scalar
 
         return Scalar(self).class_()
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
-
-    @staticmethod
-    def from_json(obj: Any) -> "OpDef":
-        from ... import _native
-
-        return _native.Codec().opdef_from_wire(obj)
-
 
 class GetOpDef(OpDef):
     __slots__ = ("key", "_form")
@@ -98,13 +99,8 @@ class GetOpDef(OpDef):
         self.validate()
 
     @property
-    def form(self) -> tuple[tuple[str, "Scalar"], ...]:
+    def form(self) -> tuple[tuple[str, State], ...]:
         return self._form
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
 
 
 class PutOpDef(OpDef):
@@ -124,13 +120,8 @@ class PutOpDef(OpDef):
         self.validate()
 
     @property
-    def form(self) -> tuple[tuple[str, "Scalar"], ...]:
+    def form(self) -> tuple[tuple[str, State], ...]:
         return self._form
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
 
 
 class PostOpDef(OpDef):
@@ -145,13 +136,8 @@ class PostOpDef(OpDef):
         self.validate()
 
     @property
-    def form(self) -> tuple[tuple[str, "Scalar"], ...]:
+    def form(self) -> tuple[tuple[str, State], ...]:
         return self._form
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)
 
 
 class DeleteOpDef(OpDef):
@@ -170,10 +156,5 @@ class DeleteOpDef(OpDef):
         self.validate()
 
     @property
-    def form(self) -> tuple[tuple[str, "Scalar"], ...]:
+    def form(self) -> tuple[tuple[str, State], ...]:
         return self._form
-
-    def to_json(self) -> dict[str, object]:
-        from ... import _native
-
-        return _native.to_wire(self)

@@ -15,7 +15,11 @@ import tinychain as tc
 def test_service_install_mutate_restart(tmp_path, transport):
     token = tc.auth.mint_rjwt_token(
         host="http://127.0.0.1:8702", actor_id="example-admin",
-        libs=["/service/example-devco/btree/1.0.0", "/service/example-devco/table/1.0.0"],
+        libs=[
+            "/service/example-devco/btree/1.0.0",
+            "/service/example-devco/table/1.0.0",
+            "/lib/example-devco/depth/1.0.0",
+        ],
     )
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([
         str(Path(__file__).resolve().parents[1]), os.environ.get("PYTHONPATH", ""),

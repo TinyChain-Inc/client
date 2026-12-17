@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import keyword
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from typing import Optional
 
 from ..serialize import serialize
@@ -166,6 +167,58 @@ class TensorGraph:
         object.__setattr__(self, "inputs", list(self.inputs))
         object.__setattr__(self, "outputs", list(self.outputs))
 
+    def content_id(self) -> str:
+        """Identify the graph's ordered interfaces and the contents of its node table."""
+        digest = hashlib.sha256()
+
+        # Frame variable-length fields so that boundaries and scalar types affect identity.
+        def update(value: object) -> None:
+            if value is None:
+                digest.update(b"n")
+            elif isinstance(value, bool):
+                digest.update(b"t" if value else b"f")
+            elif isinstance(value, int):
+                digest.update(b"i")
+                digest.update(str(value).encode("ascii"))
+                digest.update(b";")
+            elif isinstance(value, float):
+                digest.update(b"r")
+                digest.update(value.hex().encode("ascii"))
+                digest.update(b";")
+            elif isinstance(value, str):
+                data = value.encode("utf-8", errors="surrogatepass")
+                digest.update(b"s")
+                digest.update(len(data).to_bytes(8, "big"))
+                digest.update(data)
+            elif isinstance(value, Mapping):
+                digest.update(b"m")
+                digest.update(len(value).to_bytes(8, "big"))
+                for key in sorted(value):
+                    update(key)
+                    update(value[key])
+            elif isinstance(value, (tuple, list)):
+                digest.update(b"l")
+                digest.update(len(value).to_bytes(8, "big"))
+                for item in value:
+                    update(item)
+            else:
+                raise TypeError(f"unsupported graph metadata type {type(value).__name__}")
+
+        update("TensorGraph")
+        update(self.inputs)
+        update(self.outputs)
+        update(len(self.nodes))
+        for node in sorted(self.nodes, key=lambda node: node.node_id):
+            operator = type(node.operator)
+            update((node.node_id, operator.__module__, operator.__qualname__))
+            update({attr.name: getattr(node.operator, attr.name) for attr in fields(node.operator)})
+            update(node.op_params)
+            update(node.input_value_ids)
+            update(node.output_value_id)
+            update(node.output_typespec)
+
+        return digest.hexdigest()[:16]
+
 
 class TensorGraphBuilder:
     """Context manager that records tensor operations as TensorNodeRecord entries.
@@ -247,6 +300,10 @@ class TensorGraphBuilder:
         if metadata is None:
             return None
         return {"dtype": metadata["dtype"], "shape": tuple(metadata["shape"])}
+
+    def _metadata_for(self, value: object) -> Optional[dict[str, object]]:
+        value_id = self._value_map.get(id(value))
+        return None if value_id is None else self._get_value_metadata(value_id)
 
     def _value_metadata_to_boundary_dict(self, value_id: str) -> Optional[dict[str, object]]:
         """Convert normalized metadata to the `{"dtype", "shape": list(...)}` graph-boundary form."""

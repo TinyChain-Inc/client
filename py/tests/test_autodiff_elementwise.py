@@ -19,7 +19,9 @@ from tinychain.autodiff import (
     generate,
 )
 from tinychain.autodiff.vjp import default_vjp_registry
+
 from tests.autodiff_execution import NumpyAutodiffDispatcher
+from .support import inspect_ir
 
 
 def _typespec(shape, dtype="f32"):
@@ -221,14 +223,16 @@ def test_compile_derivative_program_maps_elementwise_routes():
     compiled = compile_derivative_program(_program(nodes, ["divided"]))
 
     assert compiled.params == ("seed", "other", "denom")
-    assert compiled.opdef.to_json() == {
-        "/state/scalar/op/post": [
-            ["subbed", {"$seed/sub": {"r": {"$other": []}}}],
-            ["negated", {"$subbed/mul": {"r": -1.0}}],
-            ["divided", {"$negated/div": {"r": {"$denom": []}}}],
-            ["result", [{"$divided": []}]],
-        ]
-    }
+    assert inspect_ir(compiled.opdef) == (
+        'POST',
+        (),
+        [
+            ("subbed", ("POST", "$seed/sub", {"r": ("ID", "other")})),
+            ("negated", ("POST", "$subbed/mul", {"r": -1.0})),
+            ("divided", ("POST", "$negated/div", {"r": ("ID", "denom")})),
+            ("result", [("ID", "divided")]),
+        ],
+    )
 
 
 @pytest.mark.parametrize("operator", [SubOperator(), MulOperator(), DivOperator()])

@@ -1,21 +1,29 @@
 ## Native Python core and optional local host
 
 This crate builds `tinychain_local` (distributed as `tinychain-local`), required
-by the Python client. The default feature set contains the Rust value and IR
-codecs and a format-neutral Python-object `destream` adapter. It does not include
-the server, HTTP stack, or WASM runtime. Python authoring wrappers lower to native
-scalar handles; wire interpretation is owned by `tc-value` and `tc-ir`.
+by the Python client. The default feature set includes native Python conversion
+and the outbound HTTP transport from `tc-server`. A build with
+`--no-default-features` provides native authoring support, including scalar
+operations and detached Tensor literals.
 
-Build with `--features local-host` to include `KernelHandle`, `KernelRequest`,
-and native State execution. Local composition and application definitions pass
-native values directly. Collection leaves decode with the active request's
-allocation context and remaining depth allowance. The synchronous PyO3 boundary
-uses one shared wait bridge, releases the GIL, and rejects active Tokio re-entry.
+Build with `--features local-host` to include `KernelHandle` and native State
+execution. `KernelHandle.request` lowers Python arguments and returns a native
+result handle or `None` for an operation with no result.
+Collection constructors use the admitted allocation context and depth allowance.
+The synchronous PyO3 boundary uses one shared wait bridge, releases the GIL,
+and rejects active Tokio re-entry.
+The HTTP adapter uses that bridge to drive upload encoding and row decoding.
+Hyper pulls encoded chunks from a bounded channel. Both request adapters lower
+Python literals to native values under the admitted byte budget. Ordinary
+Python bytes represent TinyChain Bytes. The HTTP adapter sends a byte body
+verbatim for `application/wasm`. Response decoding delegates
+State structure to `tc-state` and collection payloads to `tc-collection`.
 
-`Codec(max_bytes=...)` owns a current-thread runtime and a per-operation finite
-materialization budget (64 MiB by default). Its decoder and result projection
-share that budget. Scalar and Value builders enforce the owning Rust depth
-limits before publishing handles. There is no Python wire-grammar fallback.
+Native lowering has a per-operation budget and enforces the owning Rust depth
+limits. Python wrappers provide their underlying forms and typed operands.
+HTTP uses the shared Rust codecs for wire encoding and decoding. Both adapters
+lower application installations into the same native definition and apply the
+scalar depth limit to the definition body.
 
 Today, `tinychain-local` depends on the TinyChain runtime crate via a workspace-relative
 path, so building the extension assumes this repo is vendored into a runtime checkout.
@@ -33,54 +41,46 @@ If you are developing without that parent checkout, you will need to either:
 ## Embedded lifecycle
 
 Use `KernelHandle` as a context manager, or call its idempotent `shutdown()` before
-releasing the runtime or reopening storage. Consume or drop unfinished result
-handles first: shutdown drains requests and joins active finalization. Dropping a
-response does not reverse execution's commit. Cloned handles share shutdown state.
+releasing the runtime or reopening storage. Cloned handles share shutdown state.
+Shutdown revokes idle handles and cursors, drains active work, then joins active
+finalization.
 
-HTTP and Python share the bound request and canonical application definition codec.
-Adapters own conversion; the bound request owns execution, deadlines, and completion.
-Native view acquisition uses the same `TxnHandle::view` path as HTTP, including
-fixed-expiry checks around awaited storage acquisition. Both adapters use
-`Deadline::check` around synchronous conversion and ready output; pending Python
-results derive their deadline from the retained bound request.
-Owning PUT/POST/DELETE requests commit successful execution and roll back execution
-errors, timeout, and cancellation through their claimed coordinator. The host retains
-cleanup under a fresh bounded deadline; failed rollback terminates the host. Python
-conversion and projection failures select no decision and cannot reverse a commit.
-Python native handles pass State directly without serialization. Every application
-mutation of a persistent mutable collection must pass through its owning Chain.
-Returned collection views are read-only, including full reads and identity
-transforms; the adapter grants no separate mutation authority. All native results,
-including scalars and completed projections, retain their transaction capability.
-Transfers retain source capabilities through derived results. Fixed expiry rejects
-reuse; it does not revoke ownership. Retained handles can indefinitely delay
-oldest-first materialization and workspace cleanup until their last clone drops.
-Shutdown interrupts that pre-finalization wait but joins active materialization. Serialized inputs
-obey request byte limits, and asynchronous decoding and projection retain the
-original deadline. Synchronous Python conversion is checked around its execution;
-Tokio cannot preempt it.
+HTTP and Python share the kernel's execution path for admission, input
+construction, execution, and the transaction decision. Python accepts ordinary
+inputs with an absent or JSON content type. Only a Library installation can
+upload raw WASM. Ordinary map keys must be valid identifiers in both transports.
+A missing body and an explicit null are distinct. The Python HTTP client
+checks that the requested response would negotiate JSON before sending a request.
+
+For owning PUT/POST/DELETE requests the host commits successful execution and
+rolls back execution errors, timeouts, and cancellation. Rollback has its own
+bounded deadline. Failure to roll back terminates the host. Input conversion
+and response projection never select a decision. Application mutations of
+persistent collections go through the owning Chain. Returned collection views
+are read-only, including full reads and identity transforms.
+
+Python projects native State directly. Shared policy errors become structured
+Python exceptions. HTTP uses the State codec, including the canonical collection
+encoders for detached uploads. Native inputs and `StateHandle.value()` obey
+finite byte limits. The adapter checks the deadline around synchronous conversion
+because Tokio cannot preempt it.
+
+Idle result handles release request capacity at handoff. Each conversion or
+cursor acquires capacity with the GIL released. Aliases share the first
+projection outcome and the original request deadline. A rejected iteration mode
+can be retried under that same deadline. The host releases a payload at that
+deadline if its first projection has failed or has yet to succeed. After a
+successful projection, later reads are bounded by fixed transaction expiry.
+A cursor holds one snapshot and its admission through consumption, drop, or
+revocation. The host revokes parked
+cursors at their projection deadline, even when transaction cleanup is delayed.
+Shutdown revokes idle results and cursors.
+Active conversions and polls retain their capabilities until they return.
+Revoked iterators report a structured error once, then end.
 
 Synchronous adapter calls release the GIL and drive the existing Tokio runtime
-directly, without a separate adapter wait task or nested runtime. Calls from an
-active Tokio runtime are rejected. The kernel retains its own execution task to
-finish cancellation rollback; this is shared host policy, not an adapter waiting
-mechanism. Worker threads use ordinary stack sizes.
-
-Resources return native State, and `execute_bound` completes execution and its
-transaction decision before returning. Ordinary results retain a request owner
-for Python projection's deadline, capacity, and shutdown tracking. Projection
-failure leaves an already committed transaction committed. HTTP encodes the same
-native values through the State codec; neither adapter selects serialization based
-on resource provenance.
-Shared policy errors become structured Python exceptions. `StateHandle.value()`
-materializes Python wire objects through the format-neutral encoder under a
-finite byte budget, without an intermediate JSON buffer. Native State handoff
-remains unencoded.
-
-The Python encoder produces awaitable materialization results: completed scalars
-remain inline, while asynchronous containers retain boxed futures. Its private
-builders share the existing byte budget, including retained child-result slots.
-
+directly. Calls from an active Tokio runtime are rejected. Only the kernel owns
+the execution task that finishes cancellation rollback.
 
 ### Application panic policy
 

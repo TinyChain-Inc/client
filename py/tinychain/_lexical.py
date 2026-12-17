@@ -1,179 +1,129 @@
-"""Canonical lexical inspection for TinyChain IR.
-
-This module inspects immutable syntax. It does not resolve names or schedule
-execution, and it never consults an authoring Context.
-"""
+"""Inspect lexical scopes in Python authoring forms."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from tinychain_local import _MAX_SCALAR_DEPTH, _MAX_VALUE_DEPTH
 
-def requires(node: object, required: set[str]) -> None:
-    """Add the unresolved lexical inputs referenced by ``node``."""
-    from .state.collection import Collection
-    from .state.scalar import OpDef, Scalar, form_of
-    from .state.scalar.refs import After, Cond, ForEach, IdRef, OpRef, TCRef, While
+from .state import Collection, OpDef, State, TCRef, form_of
+from .state.scalar.refs import After, Cond, ForEach, IdRef, OpRef, While, _validate_id
 
-    if isinstance(node, OpDef):
-        local: set[str] = set()
-        for _, scalar in node.form:
-            requires(scalar, local)
-        local.difference_update(name for name, _ in node.form)
-        local.difference_update(node._parameters())
-        required.update(local)
-    elif isinstance(node, IdRef):
-        if node.name != "self":
-            required.add(node.name)
-    elif isinstance(node, OpRef):
-        if node.subject.startswith("$"):
-            name = node.subject[1:].partition("/")[0]
-            if name and name != "self":
-                required.add(name)
-        requires(node._argument_form(), required)
-    elif isinstance(node, After):
-        requires(node.when, required)
-        requires(node.then, required)
-    elif isinstance(node, Cond):
-        requires(node.cond, required)
-        requires(node.then, required)
-        requires(node.or_else, required)
-    elif isinstance(node, While):
-        callback: set[str] = set()
-        requires(node.cond, callback)
-        requires(node.op, callback)
-        callback.discard("state")
-        required.update(callback)
-        requires(node.state, required)
-    elif isinstance(node, ForEach):
-        requires(node.items, required)
-        body: set[str] = set()
-        requires(node.op, body)
-        body.discard(node.item_name)
-        required.update(body)
-    elif isinstance(node, TCRef):
-        ref_form = form_of(node)
-        if ref_form is not node:
-            requires(ref_form, required)
-    elif isinstance(node, (Collection, Scalar)):
-        scalar_form = form_of(node)
-        if scalar_form is not node:
-            requires(scalar_form, required)
-    elif isinstance(node, Mapping):
-        for value in node.values():
-            requires(value, required)
-    elif isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
-        for value in node:
-            requires(value, required)
+
+def _leaves(node, remaining=_MAX_SCALAR_DEPTH):
+    """Unwrap ordinary State containers, leaving scopes and collections intact."""
+    if isinstance(node, State):
+        # Forwarding a wrapper consumes no structural depth, as in native lowering.
+        for _ in range(_MAX_VALUE_DEPTH):
+            if isinstance(node, (TCRef, Collection)):
+                yield node
+                return
+            node = form_of(node)
+            if not isinstance(node, State):
+                break
+        else:
+            raise ValueError("cyclic or excessively nested State wrapper")
+
+    if isinstance(node, Mapping):
+        children = node.values()
+    elif isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray, memoryview, range)):
+        children = node
+    else:
+        if isinstance(node, OpDef):
+            yield node
+        return
+
+    if not remaining:
+        raise ValueError("State exceeds its structural depth limit")
+    for child in children:
+        yield from _leaves(child, remaining - 1)
+
+
+def is_symbolic(value: object) -> bool:
+    """A route may accept a literal OpDef or collection without inspecting its contents."""
+    return any(isinstance(form_of(leaf), TCRef) for leaf in _leaves(value))
+
+
+def _walk(node, bind, use) -> None:
+    def scope(names, visible, owner):
+        bind(names, visible, owner)
+        return visible.union(names)
+
+    def visit(node, visible):
+        for leaf in _leaves(node):
+            inspect(leaf, visible)
+
+    def inspect(node, visible):
+        if isinstance(node, OpDef):
+            names = (*node._parameters(), *(name for name, _ in node.form))
+            local = scope(names, visible, "OpDef")
+            for _, value in node.form:
+                visit(value, local)
+        elif isinstance(node, IdRef):
+            use(node.name, visible, False)
+        elif isinstance(node, OpRef):
+            if node.subject.startswith("$"):
+                name, slash, _ = node.subject[1:].partition("/")
+                use(name, visible, bool(slash))
+            visit(node._argument_form(), visible)
+        elif isinstance(node, After):
+            visit(node.when, visible)
+            visit(node.then, visible)
+        elif isinstance(node, Cond):
+            visit(node.cond, visible)
+            visit(node.then, visible)
+            visit(node.or_else, visible)
+        elif isinstance(node, While):
+            visit(node.state, visible)
+            callback = scope(("state",), visible, "While callback")
+            visit(node.cond, callback)
+            visit(node.op, callback)
+        elif isinstance(node, ForEach):
+            visit(node.items, visible)
+            visit(node.op, scope((node.item_name,), visible, "ForEach"))
+        elif isinstance(node, Collection):
+            form = form_of(node)
+            if form is not node:
+                visit(form, visible)
+
+    visit(node, frozenset())
+
+
+def requires(
+    node: object,
+    required: set[str],
+    *,
+    routed: set[str] | None = None,
+) -> None:
+    """Collect free inputs and optionally those used as routed subjects."""
+
+    def use(name, visible, is_routed):
+        if name and name != "self" and name not in visible:
+            required.add(name)
+            if routed is not None and is_routed:
+                routed.add(name)
+
+    _walk(node, lambda *_: None, use)
+
+
+def bindings(node: object, names: set[str]) -> None:
+    """Collect binders nested in the form for compiler-generated name safety."""
+    _walk(node, lambda local, *_: names.update(local), lambda *_: None)
 
 
 def validate(opdef: object) -> None:
     """Validate an OpDef as an immutable, single-assignment lexical graph."""
-    _validate_node(opdef, frozenset())
 
-
-def bindings(node: object, names: set[str]) -> None:
-    """Collect binders nested in ``node`` for compiler-generated name safety."""
-    from .state.collection import Collection
-    from .state.scalar import OpDef, Scalar, form_of
-    from .state.scalar.refs import After, Cond, ForEach, OpRef, TCRef, While
-
-    if isinstance(node, OpDef):
-        names.update(node._parameters())
-        names.update(name for name, _ in node.form)
-        for _, scalar in node.form:
-            bindings(scalar, names)
-    elif isinstance(node, While):
-        names.add("state")
-        bindings(node.cond, names)
-        bindings(node.op, names)
-        bindings(node.state, names)
-    elif isinstance(node, ForEach):
-        names.add(node.item_name)
-        bindings(node.items, names)
-        bindings(node.op, names)
-    elif isinstance(node, After):
-        bindings(node.when, names)
-        bindings(node.then, names)
-    elif isinstance(node, Cond):
-        bindings(node.cond, names)
-        bindings(node.then, names)
-        bindings(node.or_else, names)
-    elif isinstance(node, OpRef):
-        bindings(node._argument_form(), names)
-    elif isinstance(node, (Collection, Scalar, TCRef)):
-        scalar_form = form_of(node)
-        if scalar_form is not node:
-            bindings(scalar_form, names)
-    elif isinstance(node, Mapping):
-        for value in node.values():
-            bindings(value, names)
-    elif isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
-        for value in node:
-            bindings(value, names)
-
-
-def _validate_node(node: object, visible: frozenset[str]) -> None:
-    from .state.collection import Collection
-    from .state.scalar import OpDef, Scalar, form_of
-    from .state.scalar.refs import After, Cond, ForEach, IdRef, OpRef, TCRef, While, _validate_id
-
-    if isinstance(node, OpDef):
+    def bind(names, visible, owner):
         local: set[str] = set()
-        binders = (*node._parameters(), *(name for name, _ in node.form))
-        for name in binders:
+        for name in names:
             _validate_id(name)
             if name == "self":
                 raise ValueError("$self is reserved and cannot be bound")
             if name in local:
-                raise ValueError(f"duplicate OpDef binding {name!r}")
+                raise ValueError(f"duplicate {owner} binding {name!r}")
             if name in visible:
-                raise ValueError(f"OpDef binding {name!r} shadows an enclosing binding")
+                raise ValueError(f"{owner} binding {name!r} shadows an enclosing binding")
             local.add(name)
-        scope = visible | frozenset(local)
-        for _, scalar in node.form:
-            _validate_node(scalar, scope)
-    elif isinstance(node, IdRef):
-        _validate_id(node.name)
-    elif isinstance(node, OpRef):
-        if node.subject.startswith("$"):
-            _validate_id(node.subject[1:].partition("/")[0])
-        _validate_node(node._argument_form(), visible)
-    elif isinstance(node, After):
-        _validate_node(node.when, visible)
-        _validate_node(node.then, visible)
-    elif isinstance(node, Cond):
-        _validate_node(node.cond, visible)
-        _validate_node(node.then, visible)
-        _validate_node(node.or_else, visible)
-    elif isinstance(node, While):
-        _validate_node(node.state, visible)
-        if "state" in visible:
-            raise ValueError("While callback binding 'state' shadows an enclosing binding")
-        callback = visible | frozenset(("state",))
-        _validate_node(node.cond, callback)
-        _validate_node(node.op, callback)
-    elif isinstance(node, ForEach):
-        _validate_node(node.items, visible)
-        _validate_id(node.item_name)
-        if node.item_name == "self":
-            raise ValueError("$self is reserved and cannot be bound")
-        if node.item_name in visible:
-            raise ValueError(
-                f"ForEach binding {node.item_name!r} shadows an enclosing binding"
-            )
-        _validate_node(node.op, visible | frozenset((node.item_name,)))
-    elif isinstance(node, TCRef):
-        ref_form = form_of(node)
-        if ref_form is not node:
-            _validate_node(ref_form, visible)
-    elif isinstance(node, (Collection, Scalar)):
-        scalar_form = form_of(node)
-        if scalar_form is not node:
-            _validate_node(scalar_form, visible)
-    elif isinstance(node, Mapping):
-        for value in node.values():
-            _validate_node(value, visible)
-    elif isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
-        for value in node:
-            _validate_node(value, visible)
+
+    _walk(opdef, bind, lambda name, *_: _validate_id(name))

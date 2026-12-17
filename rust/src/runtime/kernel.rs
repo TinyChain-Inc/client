@@ -1,22 +1,21 @@
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pathlink::Link;
-use pyo3::Bound;
-use pyo3::exceptions::PyValueError;
-use pyo3::prelude::*;
-use pyo3::types::{PyModule, PyType};
-
-use crate::{HostStorage, Kernel};
-use super::state_handle_conversions::decode_body;
-use super::types::{
-    PyKernelConfig, PyKernelRequest, PyResponse, PyStateHandle, apply_config_overrides,
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyModule, PyString},
 };
-use super::wire::py_bearer_token;
+use tinychain::wasm_installation;
 
-fn py_token(token: &Bound<'_, PyAny>) -> PyResult<(String, Link, crate::auth::Actor)> {
+use super::{authoring, types::PyStateHandle};
+use crate::{
+    Kernel, KernelOptions, RequestBody,
+    native::{Budget, input},
+};
+
+fn trusted_actor(token: &Bound<'_, PyAny>) -> PyResult<(Link, crate::auth::Actor)> {
     use std::str::FromStr;
 
     let host = Link::from_str(&token.getattr("host")?.extract::<String>()?)
@@ -51,84 +50,24 @@ fn py_token(token: &Bound<'_, PyAny>) -> PyResult<(String, Link, crate::auth::Ac
             .map_err(|_| PyValueError::new_err("invalid public key"))?;
         crate::auth::Actor::with_verifying_key(actor_id, key)
     };
-    Ok((
-        token.getattr("bearer_token")?.extract::<String>()?,
-        host,
-        actor,
-    ))
-}
 
-fn python_kernel_builder_with_config(
-    config: PyKernelConfig,
-    trusted_actor: Option<(Link, crate::auth::Actor)>,
-    runtime: &tokio::runtime::Runtime,
-) -> PyResult<Kernel> {
-    let data_dir = config.data_dir;
-    let host_id: tc_ir::Id = config
-        .host_id
-        .parse()
-        .map_err(|error| PyValueError::new_err(format!("invalid host identity: {error}")))?;
+    token
+        .getattr("bearer_token")?
+        .cast::<PyString>()?
+        .to_str()?;
 
-    let workspace = config.workspace.ok_or_else(|| {
-        PyValueError::new_err("workspace is required for a local TinyChain kernel")
-    })?;
-
-    let data_dir = data_dir.ok_or_else(|| {
-        PyValueError::new_err("data_dir is required for a local TinyChain kernel")
-    })?;
-    let storage_limits = config.limits.storage.clone();
-    let (application_roots, workspace, protocol, protocol_actor) =
-        super::wait(runtime, async move {
-            let storage = HostStorage::new(&storage_limits);
-            let application_roots = storage.application_roots(data_dir).await?;
-            let workspace = storage.workspace(workspace)?;
-            let host: Link = "/host".parse().expect("host URI");
-            let (protocol, protocol_actor) = workspace
-                .load_or_create_protocol_authority(&host_id, host)
-                .await?;
-            Ok::<_, tc_error::TCError>((application_roots, workspace, protocol, protocol_actor))
-        })?
-        .map_err(super::tc_error)?;
-
-    let resources = crate::HostResources::new(config.limits).map_err(super::tc_error)?;
-    let gateway = crate::http_client::HttpGateway::new();
-    let host: Link = "/host".parse().expect("host URI");
-    let keyring = crate::auth::KeyringActorResolver::default();
-    keyring
-        .insert(host, protocol_actor.clone())
-        .map_err(super::tc_error)?;
-    if let Some((host, actor)) = trusted_actor {
-        keyring.insert(host, actor).map_err(super::tc_error)?;
-    }
-    let verifier = crate::auth::RjwtTokenVerifier::new(Arc::new(keyring.clone()));
-    let bootstrap = Arc::new(
-        crate::replication::ReplicationIssuer::local(&protocol, keyring.clone())
-            .map_err(super::tc_error)?,
-    );
-    let services = crate::HostServices {
-        application_roots,
-        replication: Arc::new(crate::replication::LocalClusterGateway),
-        rpc: Arc::new(gateway),
-        resources,
-        protocol,
-        verifier: Arc::new(verifier),
-        actors: keyring,
-        bootstrap,
-        bootstrap_required: false,
-    };
-
-    super::wait(runtime, Kernel::new(services, workspace))?.map_err(super::tc_error)
+    Ok((host, actor))
 }
 
 #[pyclass(name = "KernelHandle", from_py_object)]
 #[derive(Clone)]
 pub struct KernelHandle {
     inner: Arc<Kernel>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<crate::Runtime>,
 }
 
 impl KernelHandle {
-    fn from_kernel(kernel: Kernel, runtime: Arc<tokio::runtime::Runtime>) -> Self {
+    fn from_kernel(kernel: Kernel, runtime: Arc<crate::Runtime>) -> Self {
         Self {
             inner: Arc::new(kernel),
             runtime,
@@ -146,107 +85,134 @@ impl KernelHandle {
 
 #[pymethods]
 impl KernelHandle {
-    #[new]
-    #[pyo3(signature = (data_dir=None, workspace=None, request_ttl_secs=None, max_request_bytes_unauth=None))]
-    pub fn new(
-        data_dir: Option<PathBuf>,
-        workspace: Option<PathBuf>,
-        request_ttl_secs: Option<u64>,
-        max_request_bytes_unauth: Option<usize>,
-    ) -> PyResult<Self> {
-        let config = PyKernelConfig {
-            data_dir,
-            workspace,
-            ..PyKernelConfig::default()
-        };
-        let config = apply_config_overrides(config, request_ttl_secs, max_request_bytes_unauth);
-        let runtime = super::runtime()
-            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
-
-        let kernel = python_kernel_builder_with_config(config, None, &runtime)?;
-        Ok(Self::from_kernel(kernel, runtime))
-    }
-
     /// Construct a local kernel using native application handlers.
     /// Call shutdown before releasing its runtime or reopening its storage.
-    #[classmethod]
+    #[staticmethod]
     #[pyo3(signature = (data_dir=None, workspace=None, token=None, request_ttl_secs=None, max_request_bytes_unauth=None))]
     pub fn local(
-        _cls: &Bound<'_, PyType>,
         data_dir: Option<PathBuf>,
         workspace: Option<PathBuf>,
         token: Option<&Bound<'_, PyAny>>,
         request_ttl_secs: Option<u64>,
         max_request_bytes_unauth: Option<usize>,
     ) -> PyResult<Self> {
-        let config = PyKernelConfig {
-            data_dir,
-            workspace,
-            ..PyKernelConfig::default()
-        };
-        let config = apply_config_overrides(config, request_ttl_secs, max_request_bytes_unauth);
-        let runtime = super::runtime()
+        let data_dir = data_dir.ok_or_else(|| PyValueError::new_err("data_dir is required"))?;
+        let workspace = workspace.ok_or_else(|| PyValueError::new_err("workspace is required"))?;
+        let host_id = "tc-py-host".parse().expect("valid embedded host identity");
+        let mut limits = crate::HostLimits::default();
+        if let Some(secs) = request_ttl_secs.filter(|value| *value > 0) {
+            limits.transaction_ttl = std::time::Duration::from_secs(secs);
+        }
+
+        if let Some(max_bytes) = max_request_bytes_unauth.filter(|value| *value > 0) {
+            limits.ingress.request_body_bytes = max_bytes;
+        }
+
+        let keyring = crate::auth::KeyringActorResolver::default();
+        if let Some((host, actor)) = token.map(trusted_actor).transpose()? {
+            keyring.insert(host, actor).map_err(super::tc_error)?;
+        }
+
+        let runtime = crate::io_runtime()
             .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
 
-        let trusted = token
-            .map(py_token)
-            .transpose()?
-            .map(|(_, host, actor)| (host, actor));
+        let kernel = super::wait(
+            &runtime,
+            Kernel::open(
+                KernelOptions {
+                    data_dir: &data_dir,
+                    workspace: &workspace,
+                    host_id: &host_id,
+                    limits,
+                    actors: keyring,
+                    gateway: Arc::new(crate::HttpGateway),
+                    local_origins: Vec::new(),
+                    psk_keys: &[],
+                    bootstrap_required: false,
+                },
+                None,
+            ),
+        )?
+        .map_err(super::tc_error)?;
 
-        let kernel = python_kernel_builder_with_config(config, trusted, &runtime)?;
         Ok(Self::from_kernel(kernel, runtime))
     }
 
-    pub fn dispatch(&self, request: PyKernelRequest) -> PyResult<PyResponse> {
-        let bearer = py_bearer_token(&request);
-        let PyKernelRequest {
-            method,
-            path: raw_path,
-            headers,
-            body,
-        } = request;
+    /// Return the native result handle, or None when the operation has no result.
+    #[pyo3(signature = (method, path, *, body=None, headers=None))]
+    pub fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Py<PyAny>>,
+        headers: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Option<PyStateHandle>> {
+        let deadline = self.inner.deadline();
+        let mut normalized = hyper::HeaderMap::new();
+        let (method, bearer) =
+            crate::request_metadata(method, path, &mut normalized, headers, deadline)?;
 
-        let body_is_none = body.is_none();
-        let request = self
-            .wait(
-                self.inner
-                    .begin_request(method, &raw_path, body_is_none, bearer),
-            )?
-            .map_err(super::tc_error)?;
+        let bearer = bearer.map(str::to_owned);
 
-        let mut request = *request;
-        let content_type = headers.iter().find_map(|(name, value)| {
-            name.eq_ignore_ascii_case("content-type")
-                .then_some(value.as_str())
-        });
+        let response = self.wait(async {
+            Box::pin(self.inner.request(
+                deadline,
+                method,
+                path,
+                bearer,
+                async move |installation: Option<pathlink::Label>| {
+                    let input = crate::request_body(&normalized, installation, body).await?;
+                    Ok(input.map(|body| {
+                        let exact = body.exact();
+                        (body, exact)
+                    }))
+                },
+                async move |input, txn, limit, installation: Option<pathlink::Label>| {
+                    let body = match input {
+                        RequestBody::State(body) => body,
+                        RequestBody::Bytes(value, len) => {
+                            let bytes =
+                                Python::attach(|py| crate::wasm::module(value.bind(py), len))?;
 
-        let (body, _memory) = decode_body(body, content_type, &mut request, &self.runtime)?;
-        let response = self
-            .wait(request.execute_bound(body))?
-            .map_err(super::tc_error)?;
+                            return wasm_installation(bytes).map_err(super::tc_error);
+                        }
+                        RequestBody::File(file, len) => {
+                            let bytes = crate::wasm::read(file, len).await?;
+                            return wasm_installation(bytes).map_err(super::tc_error);
+                        }
+                    };
 
-        match response {
-            Some((state, request)) => Ok(PyResponse::new(
-                200,
-                None,
-                Some(PyStateHandle::from_terminal_state(
-                    state,
-                    request,
-                    Arc::clone(&self.runtime),
-                )),
-            )),
-            None => Ok(PyResponse::new(204, None, None)),
-        }
+                    let budget = Budget::new(limit);
+                    if installation.is_none() {
+                        return Box::pin(authoring::into_state(
+                            body,
+                            txn,
+                            &budget,
+                            tc_ir::MAX_SCALAR_DEPTH,
+                        ))
+                        .await;
+                    }
+
+                    let definition = Python::attach(|py| input::definition(body.bind(py), &budget))
+                        .map_err(authoring::input_error)?;
+
+                    definition.into_state(limit).map_err(super::tc_error)
+                },
+            ))
+            .await
+            .map_err(super::tc_error)?
+        })??;
+
+        Ok(response.map(|response| PyStateHandle::new(response, Arc::clone(&self.runtime))))
     }
 
-    /// Drain admitted requests and active finalization before runtime teardown.
-    /// Consume or drop unfinished result handles before calling this method.
+    /// Revoke idle results and iterators, drain active work, and join finalization.
     pub fn shutdown(&self) -> PyResult<()> {
         self.wait(self.inner.shutdown())
     }
 
-    pub fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
+    pub fn __enter__(kernel: PyRef<'_, Self>) -> PyRef<'_, Self> {
+        kernel
     }
 
     pub fn __exit__(
@@ -259,17 +225,11 @@ impl KernelHandle {
     }
 
     pub fn healthz(&self) -> PyResult<()> {
-        self.inner
-            .health(crate::Method::Get)
-            .map(|_| ())
-            .map_err(super::tc_error)
+        self.inner.health().map(|_| ()).map_err(super::tc_error)
     }
 }
 
 pub fn register_python_api(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<KernelHandle>()?;
-    module.add_class::<PyStateHandle>()?;
-    module.add_class::<PyKernelRequest>()?;
-    module.add_class::<PyResponse>()?;
-    module.add("Backend", module.getattr("KernelHandle")?)
+    module.add_class::<PyStateHandle>()
 }

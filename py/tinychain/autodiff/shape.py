@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import TypeVar
 
 from .protocol import AutodiffError
 
@@ -9,6 +10,7 @@ from .protocol import AutodiffError
 ShapeDim = int | str
 Shape = tuple[ShapeDim, ...]
 ConcreteShape = tuple[int, ...]
+_Dimension = TypeVar("_Dimension")
 
 
 def typespec_shape(typespec: dict[str, object] | None) -> ConcreteShape:
@@ -292,62 +294,52 @@ def matmul_output_shape(
     return batch_shape + (lhs[-2], rhs[-1])
 
 
-def _normalize_mean_axes(axes: object, rank: int) -> tuple[int, ...]:
-    if isinstance(axes, int) and not isinstance(axes, bool):
-        raw_axes: tuple[object, ...] = (axes,)
-    elif isinstance(axes, Sequence) and not isinstance(axes, (str, bytes)):
-        raw_axes = tuple(axes)
-    else:
-        raise AutodiffError(
-            "reduction_shape_mismatch",
-            f"mean axes must be an integer or a sequence of integers; got {axes!r}",
-        )
+def normalize_reduction_axes(
+    axes: object, rank: int, *, malformed: str = "reduction_shape_mismatch"
+) -> tuple[int, ...]:
+    """Resolve signed axes against a known rank, preserving the caller's order."""
+    if type(axes) is int:
+        axes = (axes,)
+    if not isinstance(axes, Sequence) or isinstance(axes, (str, bytes, bytearray)):
+        raise AutodiffError(malformed, "reduction axes must be an integer or a sequence of integers")
 
     normalized: list[int] = []
-    for axis in raw_axes:
-        if not isinstance(axis, int) or isinstance(axis, bool):
-            raise AutodiffError(
-                "reduction_shape_mismatch",
-                f"mean axis {axis!r} must be an integer",
-            )
+    for axis in axes:
+        if type(axis) is not int:
+            raise AutodiffError(malformed, "reduction axes must be integers")
         normalized_axis = axis + rank if axis < 0 else axis
         if normalized_axis < 0 or normalized_axis >= rank:
             raise AutodiffError(
                 "reduction_shape_mismatch",
-                f"mean axis {axis} is out of range for rank {rank}",
+                f"reduction axis {axis} is out of range for rank {rank}",
             )
         normalized.append(normalized_axis)
 
     if len(set(normalized)) != len(normalized):
-        raise AutodiffError(
-            "reduction_shape_mismatch",
-            f"mean axes must be unique after normalization: {normalized}",
-        )
+        raise AutodiffError(malformed, "reduction axes must be unique after normalization")
     return tuple(normalized)
 
 
-def mean_output_shape(shape: Shape, axes: object, *, keepdims: bool) -> Shape:
-    """Compute the proven mean-reduction output shape.
-
-    Axes may be a single integer or a non-string sequence of integers;
-    negative axes normalize against rank; normalized axes must be in range and
-    unique (`reduction_shape_mismatch`); `keepdims` replaces reduced
-    dimensions with `1` instead of removing them; a fully reduced shape
-    yields the empty (rank-zero) shape; reducing a symbolic dimension raises
-    `unresolved_symbolic_shape`.
-    """
-    rank = shape_rank(shape)
-    normalized_axes = _normalize_mean_axes(axes, rank)
-    for axis in normalized_axes:
+def mean_output_shape(shape: Shape, axes: Sequence[int], *, keepdims: bool) -> Shape:
+    """A differentiable mean needs a known element count over the normalized axes."""
+    for axis in axes:
         dim = shape[axis]
         if isinstance(dim, str):
             raise AutodiffError(
                 "unresolved_symbolic_shape",
                 f"mean reduction over symbolic dimension {dim!r} at axis {axis} is unresolved",
             )
+    return reduction_output_shape(shape, axes, keepdims)
+
+
+def reduction_output_shape(
+    shape: tuple[_Dimension, ...], axes: Sequence[int], keepdims: bool
+) -> tuple[_Dimension | int, ...]:
+    """Project the retained dimensions of a reduction with known axes."""
+    reduced = set(axes)
     if keepdims:
-        return tuple(1 if index in normalized_axes else dim for index, dim in enumerate(shape))
-    return tuple(dim for index, dim in enumerate(shape) if index not in normalized_axes)
+        return tuple(1 if axis in reduced else dim for axis, dim in enumerate(shape))
+    return tuple(dim for axis, dim in enumerate(shape) if axis not in reduced)
 
 
 def normalize_transpose_permutation(perm: object) -> tuple[int, ...]:
@@ -366,14 +358,14 @@ def normalize_transpose_permutation(perm: object) -> tuple[int, ...]:
     return perm_tuple
 
 
-def transpose_output_shape(shape: Shape, perm: object) -> Shape:
+def transpose_output_shape(shape: tuple[_Dimension, ...], perm: object) -> tuple[_Dimension, ...]:
     """Compute the proven transpose output shape.
 
     The permutation length must equal the input rank and each axis must
     appear exactly once (`invalid_permutation`); the output shape follows the
     permutation.
     """
-    rank = shape_rank(shape)
+    rank = len(shape)
     perm_tuple = normalize_transpose_permutation(perm)
     if len(perm_tuple) != rank or sorted(perm_tuple) != list(range(rank)):
         raise AutodiffError(

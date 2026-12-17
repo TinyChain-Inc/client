@@ -6,7 +6,10 @@ import pytest
 
 import tinychain as tc
 from tinychain.autodiff import AutodiffError
-from tinychain.library import compile_ir, library_definition
+from tinychain.library import compile_ir
+
+from .support import inspect_ir
+
 
 def test_library_routes_return_typed_refs():
     class A(tc.Library):
@@ -54,6 +57,17 @@ def test_route_type_hints_resolve_to_runtime_value_types():
         def typed(self, n: tc.Number, b: tc.Bool, m: tc.Map, t: tc.Tuple) -> tc.Tuple:
             ...
 
+        @tc.get
+        def labels(self) -> tc.Tuple[tc.Map[tc.String]]:
+            ...
+
+        @tc.get
+        def label(self, cxt):
+            cxt.labels = self.labels()
+            return cxt.labels[0]["name"]
+
+    assert isinstance(A.label.opdef(A()).form[-1][1], tc.String)
+
     hello_sig = inspect.signature(A().hello)
     assert hello_sig.parameters["name"].annotation is tc.String
     assert hello_sig.return_annotation is tc.String
@@ -83,8 +97,8 @@ def test_library_routes_return_typed_value_refs():
             ...
 
         @tc.get
-        def flag(self) -> tc.Bool:
-            ...
+        def flag(self, active: bool) -> tc.Bool:
+            return active.logical_not()
 
         @tc.get
         def obj(self) -> tc.Map:
@@ -97,9 +111,17 @@ def test_library_routes_return_typed_value_refs():
     a = A()
     with tc.backend(mode="deferred"):
         assert isinstance(a.number(), tc.Number)
-        assert isinstance(a.flag(), tc.Bool)
+        flag = a.flag(active=True)
+        assert isinstance(flag, tc.Bool)
+        with pytest.raises(TypeError):
+            bool(flag)
         assert isinstance(a.obj(), tc.Map)
         assert isinstance(a.seq(), tc.Tuple)
+
+    assert inspect_ir(A.flag.opdef(a))[2] == [("result", ("POST", "$active/not", {}))]
+    assert not tc.Bool(False)
+    with pytest.raises(TypeError):
+        tc.Bool(1)
 
 
 def test_library_routes_compile_opdef_routes():
@@ -116,7 +138,7 @@ def test_library_routes_compile_opdef_routes():
     ir = compile_ir(a)
 
     route = ir[A.class_id().path]["echo"]
-    assert tc.URI("state", "scalar", "op", "post").path in route
+    assert isinstance(route, tc.state.PostOpDef)
 
 
 def test_library_routes_preserve_dict_as_one_result_value():
@@ -131,10 +153,8 @@ def test_library_routes_preserve_dict_as_one_result_value():
 
     ir = compile_ir(A)
     route = ir[A.class_id().path]["stats"]
-    opdef = route[tc.URI("state", "scalar", "op", "post").path]
-
-    assert [name for name, _ in opdef] == ["result"]
-    assert set(opdef[0][1]) == {"min", "max"}
+    assert [name for name, _ in route.form] == ["result"]
+    assert set(inspect_ir(route.form[0][1])) == {"min", "max"}
 
 
 def test_library_route_return_annotations_do_not_change_compiled_mapping():
@@ -153,12 +173,30 @@ def test_library_route_return_annotations_do_not_change_compiled_mapping():
             stats_map = {"max": x}
             return stats_map
 
+        @tc.get
+        def nested(self, cxt):
+            return tc.Map({"calls": tc.Tuple([self.stats(x=1)])})
+
+        @tc.get
+        def plain(self, cxt):
+            return {"calls": [self.stats(x=1)]}
+
     ir = compile_ir(A)
     routes = ir[A.class_id().path]
-    assert routes["stats"] == routes["untyped_stats"]
+    assert inspect_ir(routes["stats"]) == inspect_ir(routes["untyped_stats"])
+    assert inspect_ir(routes["nested"]) == inspect_ir(routes["plain"])
 
 
-def test_library_routes_lower_runtime_refs_to_canonical_ir():
+def test_library_routes_lower_runtime_refs_to_canonical_ir(monkeypatch):
+    context = tc.auth.context
+    calls = []
+
+    def describe_context():
+        calls.append(True)
+        return context()
+
+    monkeypatch.setattr(tc.auth, "context", describe_context)
+
     class A(tc.Library):
         publisher = "example-devco"
         resource_name = "a"
@@ -170,12 +208,8 @@ def test_library_routes_lower_runtime_refs_to_canonical_ir():
 
     route = compile_ir(A)[A.class_id().path]["auth_context"]
 
-    assert route == {
-        "/state/scalar/op/get": [
-            "key",
-            [["result", {"/host/auth/context": [None]}]],
-        ]
-    }
+    assert len(calls) == 1
+    assert inspect_ir(route) == ("GET", ("key",), [("result", ("GET", "/host/auth/context", None))])
 
 
 def test_library_routes_lower_parameterized_runtime_refs_for_every_verb():
@@ -213,9 +247,10 @@ def test_library_routes_lower_parameterized_runtime_refs_for_every_verb():
         ("delete_ref", "delete"),
     ):
         route = routes[name]
-        assert list(route) == [f"/state/scalar/op/{method}"]
-        assert set(route) != {"method", "path"}
-        assert "/state/scalar/value" in repr(route)
+        assert route.method == method.upper()
+        (name, call), = route.form
+        assert name == "result"
+        assert inspect_ir(call)[:2] == (method.upper(), "/state/scalar/value")
 
 
 def test_autobox_rejects_runtime_requests_outside_route_compilation():
@@ -283,7 +318,7 @@ def test_grad_is_call_site_transform_stub_not_route_decorator():
 
     routes = compile_ir(A)[A.class_id().path]
 
-    assert "grad" not in routes["identity"]
+    assert isinstance(routes["identity"], tc.state.PostOpDef)
     with pytest.raises(AutodiffError) as exc:
         tc.grad(A().identity, wrt=("v0",))
 
@@ -312,9 +347,9 @@ def test_grad_cannot_be_used_as_route_metadata_decorator():
             def bad(self, x: tc.Number) -> tc.Number:
                 return x
 
-    definition = library_definition(A)
+    definition = compile_ir(A)
     route = definition[A.class_id().path]["identity"]
-    assert tc.URI("state", "scalar", "op", "post").path in route
+    assert isinstance(route, tc.state.PostOpDef)
 
 
 def test_grad_tensor_target_fails_until_route_tracing_is_implemented():
@@ -344,7 +379,7 @@ def test_library_routes_use_decorator_time_source_capture(monkeypatch):
 
     ir = compile_ir(A)
     route = ir[A.class_id().path]["echo"]
-    assert tc.URI("state", "scalar", "op", "post").path in route
+    assert isinstance(route, tc.state.PostOpDef)
 
 
 def test_library_routes_accept_uri_subjects_for_oprefs():
@@ -503,17 +538,16 @@ def test_remote_install_definition_uses_resource_name(monkeypatch):
         def __init__(self, *_args, **_kwargs):
             ...
 
-        def request(self, method, path, *, body):
+        def request(self, method, path, *, body, headers, **_):
             captured["method"] = method
             captured["path"] = path
             captured["body"] = body
-            return "ok"
 
     monkeypatch.setattr("tinychain.host.Host", FakeHost)
 
     result = install(RemoteLib, remote="https://api.example.test", token="t")
 
-    assert result == "ok"
+    assert result is None
     assert list(captured["body"].keys()) == [
         "/lib/applied-physics/remote-lib/0.1.0"
     ]
@@ -614,7 +648,7 @@ def test_identity_consumers_are_class_authoritative():
     assert instance.id().path == expected
     assert instance.link().path == expected
     assert Canonical.class_id().path == expected
-    assert list(library_definition(instance).keys()) == [expected]
+    assert list(compile_ir(instance).keys()) == [expected]
 
     assert "ping" in compile_ir(instance)[expected]
 

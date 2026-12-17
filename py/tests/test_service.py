@@ -1,10 +1,11 @@
-import json
 from pathlib import Path
 
 import pytest
 
 import tinychain as tc
-from tinychain.library import library_definition
+from tinychain.library import compile_ir
+
+from .support import inspect_ir
 
 
 class Example(tc.Service):
@@ -20,19 +21,19 @@ class Example(tc.Service):
 
     @tc.put
     def insert(self, cxt, key, value):
-        return self.data._put(value, "insert", key=key)
+        return self.data._put(value, key=key)
 
     @tc.post
     def append(self, cxt, key, value):
-        return self.data._put(value, "insert", key=key)
+        return self.data._put(value, key=key)
 
 
-def test_service_definition_matches_server_fixture():
-    fixture = Path(__file__).with_name("fixtures") / "service.json"
-    assert library_definition(Example) == json.loads(fixture.read_text())
+def test_service_definition_uses_class_declarations():
+    definition = inspect_ir(compile_ir(Example))
     instance = Example()
     instance.label = "not the definition"
-    assert library_definition(instance) == library_definition(Example)
+    assert inspect_ir(compile_ir(instance)) == definition
+    assert definition[Example.class_id().path]["label"] == "native"
     assert tc.state.form_of(instance.data.count()).subject == str(instance.id().child("data", "count"))
 
 
@@ -44,17 +45,25 @@ def test_service_inheritance_and_delete():
         def remove(self, cxt, key):
             return self.data.delete(key)
 
-    body = library_definition(Child)[str(Child.class_id())]
-    assert body["label"] == "child"
+    body = compile_ir(Child)[str(Child.class_id())]
+    assert inspect_ir(body["label"]) == "child"
     assert {"count", "insert", "append", "remove", "data"} <= body.keys()
-    assert "$self/data" in str(body["remove"])
+    assert inspect_ir(body["remove"]) == ("DELETE", ("key",), [
+        ("result", ("DELETE", "$self/data", ("ID", "key"))),
+    ])
     with tc.backend(mode="deferred"):
         call = Child().count(key=None)
     assert tc.state.form_of(call).path.endswith("/count")
 
 
-@pytest.mark.parametrize("subject", [tc.Tensor.dense("u64", [1], [1]), tc.collection.BTree(tc.state.IdRef("tree")), tc.collection.BTree([["key", "/state/scalar/value/number"]], [[1]])])
-def test_sync_rejects_unsupported_or_populated_subjects(subject):
+@pytest.mark.parametrize("subject", [
+    tc.Tensor.dense("u64", [1], [1]),
+    tc.Tensor.dense("u64", [1], []),
+    tc.Tensor.sparse("u64", [1], []),
+    tc.collection.BTree(tc.state.IdRef("tree")),
+    tc.collection.BTree([["key", "/state/scalar/value/number"]], [[1]]),
+])
+def test_sync_rejects_values_and_symbolic_collections(subject):
     with pytest.raises((TypeError, ValueError)):
         tc.chain.Sync(subject)
 
@@ -69,7 +78,7 @@ def test_service_rejects_bare_collection_and_constructor():
 
     for cls in (Bare, Constructed):
         with pytest.raises(TypeError):
-            library_definition(cls)
+            compile_ir(cls)
 
 
 def test_service_dependencies_and_scalar_self_binding():
@@ -82,8 +91,13 @@ def test_service_dependencies_and_scalar_self_binding():
         def echo(self, cxt, key):
             return key
 
+    class Label(tc.String):
+        def __init__(self, *, text):
+            super().__init__(text)
+
     class Dependent(Example):
         dependency = Dependency()
+        label = Label(text="native")
 
         @tc.get
         def echo(self, cxt, key):
@@ -97,10 +111,14 @@ def test_service_dependencies_and_scalar_self_binding():
         def nested_call(self, key):
             return self.count(key=key)
 
-    definition = library_definition(Dependent)[str(Dependent.class_id())]
-    assert str(Dependency.class_id()) in str(definition["echo"])
-    assert "$self/label" in str(definition["name_value"])
-    assert "$self/count" in str(definition["nested_call"])
+    assert type(Dependent().label) is Label
+    definition = compile_ir(Dependent)[str(Dependent.class_id())]
+    echo, = tc.state.form_of(definition["echo"]).form
+    name_value, = tc.state.form_of(definition["name_value"]).form
+    nested_call, = tc.state.form_of(definition["nested_call"]).form
+    assert inspect_ir(echo[1]) == ("GET", Dependency.class_id().child("echo").path, ("ID", "key"))
+    assert inspect_ir(name_value[1]) == ("GET", "$self/label", None)
+    assert inspect_ir(nested_call[1]) == ("GET", "$self/count", ("ID", "key"))
     assert Dependency.class_id() in Dependent().dependencies
     class Inherited(Dependent):
         pass
@@ -131,14 +149,14 @@ def test_compilation_discovers_once_and_binds_only_symbolic_members(monkeypatch)
 
     monkeypatch.setattr(Example, "_members", classmethod(members))
     monkeypatch.setattr(tc.chain.Sync, "_bind", bind)
-    expected = json.loads((Path(__file__).with_name("fixtures") / "service.json").read_text())
-    assert library_definition(instance) == expected
+    definition = compile_ir(instance)[Example.class_id().path]
+    assert inspect_ir(definition["count"]) == ("GET", ("key",), [("result", ("GET", "$self/data/count", None))])
     assert discoveries == [Example]
     assert paths == ["$self/data"]
 
     discoveries.clear()
     paths.clear()
-    assert Example.count.opdef(instance).to_json() == expected[str(Example.class_id())]["count"]
+    assert inspect_ir(Example.count.opdef(instance)) == inspect_ir(definition["count"])
     assert discoveries == [Example]
     assert paths == ["$self/data"]
 
@@ -146,14 +164,14 @@ def test_compilation_discovers_once_and_binds_only_symbolic_members(monkeypatch)
         publisher = ""
 
     discoveries.clear()
-    for action in (Invalid, lambda: library_definition(Invalid), lambda: Invalid.count.opdef(Invalid)):
+    for action in (Invalid, lambda: compile_ir(Invalid), lambda: Invalid.count.opdef(Invalid)):
         with pytest.raises(TypeError, match="requires class"):
             action()
     assert discoveries == []
 
 
-def test_library_literal_results_and_construction_validation_are_unchanged(monkeypatch):
-    marker = object()
+def test_library_compiles_visible_routes_and_literal_results(monkeypatch):
+    marker = "class literal"
     subjects = []
 
     class Plain(tc.Library):
@@ -172,7 +190,11 @@ def test_library_literal_results_and_construction_validation_are_unchanged(monke
             return key
 
     class Child(Plain):
-        pass
+        resource_name = "child"
+
+        @tc.post
+        def echo(self, value: tc.Number):
+            return value
 
     discoveries = []
     original_members = Plain._members.__func__
@@ -183,23 +205,32 @@ def test_library_literal_results_and_construction_validation_are_unchanged(monke
 
     monkeypatch.setattr(Plain, "_members", classmethod(members))
     for _ in range(2):
-        assert library_definition(Plain)[str(Plain.class_id())]["literal"] is marker
+        assert compile_ir(Plain)[str(Plain.class_id())]["literal"] == marker
     assert discoveries == [Plain, Plain]
     assert subjects[0] is not subjects[1]
     discoveries.clear()
     Plain.echo.opdef(Plain())
     assert discoveries == []
     instance = Plain()
-    instance.literal_value = object()
-    assert library_definition(instance)[str(Plain.class_id())]["literal"] is instance.literal_value
-    assert library_definition(Child)[str(Child.class_id())] == {}
+    instance.literal_value = "instance literal"
+    assert compile_ir(instance)[str(Plain.class_id())]["literal"] == instance.literal_value
+    routes = compile_ir(Child)[str(Child.class_id())]
+    assert routes["literal"] == marker
+    assert isinstance(routes["echo"], tc.state.PostOpDef)
+    with tc.backend(mode="deferred"):
+        assert Child().literal().path == Child.class_id().child("literal").path
+
+    class Hidden(Child):
+        echo = None
+
+    assert compile_ir(Hidden)[str(Hidden.class_id())] == {"literal": marker}
 
     class Invalid(Plain):
         classes = (object,)
 
     Invalid()  # Class declarations are validated when compiling, not constructing.
     with pytest.raises(TypeError, match="Class subclasses"):
-        library_definition(Invalid)
+        compile_ir(Invalid)
 
 
 def test_bound_service_collection_uses_a_canonical_link_subject():
@@ -208,5 +239,13 @@ def test_bound_service_collection_uses_a_canonical_link_subject():
     instance = Example()
     address = str(instance.id().child("data"))
     assert isinstance(tc.state.form_of(instance.data), Link)
-    assert instance.data.to_json() == Link(address).to_json()
+    assert inspect_ir(instance.data) == address
     assert tc.state.form_of(instance.data.count()).subject == address + "/count"
+
+    class Invalid(Example):
+        @tc.post
+        def check(self, cxt):
+            return 1 if self.data else 0
+
+    with pytest.raises(TypeError):
+        compile_ir(Invalid)

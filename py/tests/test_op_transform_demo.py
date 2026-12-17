@@ -4,6 +4,7 @@ import pathlib
 
 import tinychain as tc
 import tinychain.testing as tc_testing
+
 from .support import install_token, require_cargo
 
 
@@ -108,7 +109,7 @@ def test_op_transform_autodiff_demo(tmp_path: pathlib.Path) -> None:
                 data_dir=tmp_path,
                 token=token,
             )
-            assert resp.status == 204
+            assert resp is None
 
         with tc.backend(kernel):
             double_nodes = tc_testing.run_with_timeout(20, lambda: c.reflected_form_size(op=double_op))

@@ -44,20 +44,14 @@ class Service(Library):
 
     @classmethod
     def _members(cls):
-        members = {}
         excluded = (
             set(vars(Library)) | set(vars(Service)) | Library._IDENTITY_FIELDS
             | {"dependencies", "authority", "classes"}
         )
-        for base in reversed(cls.__mro__):
-            if base in (object, Library, Service):
-                continue
-            if "__init__" in vars(base):
-                raise TypeError("Service members must be declared on the class, not in __init__")
-            for name, attr in vars(base).items():
-                if name.startswith("_") or name in excluded:
-                    continue
-                members[name] = attr
+        members = {
+            name: attr for name, attr in cls._declarations(Service).items()
+            if not name.startswith("_") and name not in excluded
+        }
         for name, attr in members.items():
             if isinstance(attr, Collection):
                 raise TypeError(f"persistent member {name!r} must be wrapped in Sync")
@@ -75,4 +69,4 @@ class Service(Library):
             elif not isinstance(attr, (Library, Route)):
                 value = autobox(attr)
                 form = GetOpRef(self._route_subject(name), None)
-                setattr(self, name, type(value)(form))
+                setattr(self, name, value._with_form(form))

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Iterable, Optional
+from typing import Iterable, Optional, get_origin
 from urllib.parse import quote, unquote
+
 
 @dataclass(frozen=True, slots=True, init=False)
 class URI:
@@ -276,18 +277,25 @@ def _path_from_subject(subject: object, *parts: str) -> str:
     if isinstance(resolved, URI):
         return resolved.child(*parts).path if parts else resolved.path
 
-    if parts:
-        raise TypeError("cannot append path segments to a Scalar URI")
+    from .state.value import Link
 
-    raw: object = resolved
-    if hasattr(raw, "to_json"):
-        raw = raw.to_json()
-    return URI.parse(str(raw)).path
+    if isinstance(resolved, Link):
+        base = URI.parse(resolved._form)
+        return base.child(*parts).path if parts else base.path
+
+    raise TypeError("expected a concrete URI or Link")
 
 
 def uri(subject: object) -> URI | "Scalar":
     if isinstance(subject, URI):
         return subject
+
+    hint = getattr(subject, "__orig_class__", subject)
+    origin = get_origin(hint)
+    if origin is not None:
+        if hasattr(origin, "_uri_for_hint"):
+            return origin._uri_for_hint(hint)
+        subject = origin
 
     if hasattr(subject, "__uri__"):
         base_value = getattr(subject, "__uri__")

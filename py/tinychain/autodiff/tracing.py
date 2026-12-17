@@ -36,7 +36,6 @@ from .graph import (
 )
 from .protocol import AutodiffError
 from .shape import (
-    _normalize_mean_axes,
     check_compatible_operand_dtypes,
     check_differentiable_dtype,
     elementwise_broadcast_shape,
@@ -126,10 +125,11 @@ def _infer_mean(
     if metadata is None:
         return {"axes": axes, "keepdims": keepdims}, None
     shape = tuple(metadata["shape"])
-    normalized_axes = _normalize_mean_axes(axes, len(shape))
+    if not isinstance(axes, list) or any(type(axis) is not int for axis in axes):
+        raise AutodiffError("reduction_shape_mismatch", "traced mean requires static axes")
     dtype = check_differentiable_dtype(str(metadata["dtype"]))
     output_shape = mean_output_shape(shape, axes, keepdims=keepdims)
-    op_params = {"axes": list(normalized_axes), "keepdims": keepdims}
+    op_params = {"axes": axes, "keepdims": keepdims}
     return op_params, _boundary_typespec(dtype, output_shape)
 
 

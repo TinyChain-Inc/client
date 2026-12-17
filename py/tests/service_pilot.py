@@ -22,6 +22,22 @@ class TableExample(Example):
     )))
 
     @tc.put
+    def insert(self, key, value):
+        return self.data.insert(key, value)
+
+    @tc.post
+    def append(self, key, value):
+        return self.data.insert(key, value)
+
+    @tc.post
+    def delete_row(self, key):
+        return self.data.delete(key)
+
+    @tc.post
+    def upsert_row(self, key, value):
+        return self.data.upsert(key, value)
+
+    @tc.put
     def insert_then_fail(self, cxt, key, value):
         return tc.after(
             self.data.insert(key, value),
@@ -56,7 +72,7 @@ class TableExample(Example):
 
     @tc.get
     def retained_argument(self, cxt, key):
-        return {"table": tc.state.form_of(self.data._get(rtype=tc.collection.Table))}
+        return {"table": self.data}
 
     @tc.post
     def truncate_argument(self, table: tc.collection.Table):
@@ -67,6 +83,7 @@ def run(root, transport, phase, token):
     process = None
     kernel = None
     authority = None
+    remote = None
     if transport == "local":
         kernel = _local.kernel_handle().local(
             data_dir=str(root / "data"), workspace=str(root / "workspace"), token=token,
@@ -79,11 +96,24 @@ def run(root, transport, phase, token):
             f"--secret-key-b64={token.secret_key_b64}",
         ])
         authority = tc.URI.parse(f"http://{address}")
+        remote = tc.Host(str(authority), token=token)
     try:
+        if phase == "write":
+            identity = "/lib/example-devco/depth/1.0.0"
+            request = kernel.request if kernel else remote.request
+            headers = [("authorization", f"Bearer {token.bearer_token}")]
+            nested = 1
+            # The member map uses one of the 16 structural levels.
+            for _ in range(15):
+                nested = [nested]
+            request("PUT", "/lib", body={identity: {"value": nested}}, headers=headers)
+            with pytest.raises((ValueError, RuntimeError), match="nesting limit"):
+                request("PUT", "/lib", body={identity: {"value": [nested]}}, headers=headers)
+
         for cls in (Example, TableExample):
             service = cls(authority=authority)
-            options = {"kernel": kernel} if kernel else {"remote": str(authority)}
-            with tc.backend(kernel=kernel, token=token, headers=[("authorization", f"Bearer {token.bearer_token}")]):
+            options = {"kernel": kernel} if kernel else {"remote": remote}
+            with tc.backend(kernel=kernel, token=token, remote=remote):
                 if phase == "write":
                     tc.install(cls, token=token, **options)
                     assert tc.execute(service.label) == "native"
@@ -122,11 +152,11 @@ def run(root, transport, phase, token):
                         assert tc.execute(service.data.contains([4])) is False
 
                         if kernel is not None:
-                            response = kernel.dispatch(_local.kernel_request(
+                            response = kernel.request(
                                 "POST", cls.class_id().path + "/append",
-                                [("authorization", f"Bearer {token.bearer_token}")],
-                                _local.state_handle(json.dumps({"key": [4], "value": [4]})),
-                            ))
+                                headers=[("authorization", f"Bearer {token.bearer_token}")],
+                                body={"key": [4], "value": [4]},
+                            )
                             # Execution commits before this result is projected;
                             # dropping its request ownership cannot undo the write.
                             assert service.count(key=None) == 4
@@ -140,11 +170,24 @@ def run(root, transport, phase, token):
                         tc.execute(service.data.delete([4]))
                         assert service.count(key=None) == 3
 
+                        for invalid in (None, {"key": 1}, []):
+                            with pytest.raises(RuntimeError) as error:
+                                service.delete_row(key=invalid)
+                            assert error.value.code == "bad_request"
+                            with pytest.raises(RuntimeError) as error:
+                                service.upsert_row(key=invalid, value={"value": 99})
+                            assert error.value.code == "bad_request"
+
+                        with pytest.raises(RuntimeError) as error:
+                            tc.execute(service.data.where(key=slice(None, "oops")).truncate())
+                        assert error.value.code == "bad_request"
+                        assert list(tc.execute(service.data.where()).values()) == [[1, 1], [2, 2], [3, 3]]
+
                         assert service.update_range(value=11) is None
                         assert tc.execute(service.data[[1]]) == [1, 11]
                         assert tc.execute(service.data[[2]]) == [2, 11]
                         assert tc.execute(service.data[[3]]) == [3, 3]
-                        tc.execute(service.data.insert([5], [5]))
+                        service.upsert_row(key=[5], value=[5])
                         assert service.truncate_range(key=5) is None
                         assert tc.execute(service.data.contains([5])) is False
                         with pytest.raises((ValueError, RuntimeError), match="read-only"):
@@ -153,25 +196,21 @@ def run(root, transport, phase, token):
 
                         if kernel is not None:
                             headers = [("authorization", f"Bearer {token.bearer_token}")]
-                            argument = kernel.dispatch(_local.kernel_request(
-                                "GET", cls.class_id().child("retained_argument").path,
-                                headers, None,
-                            )).body
-                            clone = argument.clone_handle()
+                            argument = kernel.request(
+                                "GET", cls.class_id().child("retained_argument").path, headers=headers,
+                            )
                             try:
-                                # Transfer the native map without projecting its Table.
-                                # Cloning or handing off a view cannot restore writes.
-                                with pytest.raises(RuntimeError, match="read-only"):
-                                    kernel.dispatch(_local.kernel_request(
+                                # A live response cannot be passed into a second request.
+                                with pytest.raises(TypeError):
+                                    kernel.request(
                                         "POST", cls.class_id().child("truncate_argument").path,
-                                        headers, clone,
-                                    ))
-                                projected = argument.value()
-                                rows = projected["table"][str(tc.URI(tc.collection.Table))][1]
+                                        headers=headers, body=argument,
+                                    )
+                                rows = list(argument.value()["table"].values())
                                 assert rows == [[1, 11], [2, 11], [3, 3]]
                                 assert service.count(key=None) == 3
                             finally:
-                                del clone, argument
+                                del argument
                 else:
                     assert service.count(key=None) == 3
                     if cls is TableExample:

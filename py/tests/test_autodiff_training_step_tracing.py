@@ -205,29 +205,11 @@ def test_trace_loss_rejects_non_tensor_return_naming_what_it_returned(
 
 
 def _returns_a_foreign_scalar(*, x: object, w: object, y: object) -> object:
-    """Compute normally, then return a `Scalar` this trace never produced.
-
-    `tc.String` is a `Scalar` subclass (see the module MRO note in
-    `training_step.trace_loss`), so it passes the `isinstance(result, Scalar)`
-    check the same way a genuine reduction output does -- but it was never
-    registered by this builder, so it has no value id here. The escape is
-    not narrow to a foreign `Tensor`: any untraced `Scalar` subclass reaches
-    the same path, `tc.String` and `tc.Number` included.
-    """
     x @ w - y
-    return tc.String("hello")
+    return tc.Number(1)
 
 
-def test_trace_loss_rejects_a_foreign_scalar_this_trace_never_produced() -> None:
-    """A `Scalar` that passes the type check but was never traced here.
-
-    Today this is a bare `ValueError` from `TensorGraphBuilder.value_id`
-    ("object was never traced by this TensorGraphBuilder"), escaping
-    uncategorized -- an NFR-129-004 breach `isinstance(result, Scalar)`
-    alone cannot close, since the object genuinely is a `Scalar`. The
-    contract is `invalid_loss_output`, naming that the loss returned a
-    scalar this trace never produced.
-    """
+def test_trace_loss_rejects_a_number_from_outside_the_trace() -> None:
     with tc.scoped_context():
         with pytest.raises(AutodiffError) as error:
             trace_loss(

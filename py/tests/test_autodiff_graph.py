@@ -1,4 +1,5 @@
 import pytest
+
 import tinychain as tc
 from tinychain.autodiff import (
     AddOperator,
@@ -16,13 +17,11 @@ from tinychain.autodiff import (
 )
 from tinychain.autodiff.tracing import _infer_transpose, finalize_typed_graph
 
+from .support import inspect_ir
+
 
 def _make_tensor(name: str) -> tc.Tensor:
     return tc.Tensor(tc.state.TCRef(tc.state.IdRef(name)))
-
-
-def _json(value):
-    return tc.state.form_of(value).to_json()
 
 
 @pytest.fixture
@@ -218,7 +217,7 @@ class TestAddRecording:
         assert graph.outputs == [graph.nodes[0].output_value_id]
 
     def test_add_fallthrough_outside_context(self, x, y):
-        assert _json(x + y) == {"$x/add": {"r": {"$y": []}}}
+        assert inspect_ir(x + y) == ('POST', '$x/add', {'r': ('ID', 'y')})
 
 
 class TestMatmulRecording:
@@ -242,7 +241,7 @@ class TestMatmulRecording:
         assert node.output_value_id not in (lhs_vid, rhs_vid)
 
     def test_matmul_fallthrough_outside_context(self, lhs, rhs):
-        assert _json(lhs @ rhs) == {"$lhs/matmul": {"r": {"$rhs": []}}}
+        assert inspect_ir(lhs @ rhs) == ('POST', '$lhs/matmul', {'r': ('ID', 'rhs')})
 
 
 class TestTransposeRecording:
@@ -265,7 +264,7 @@ class TestTransposeRecording:
         assert node.output_value_id != node.input_value_ids[0]
 
     def test_transpose_fallthrough_outside_context(self, x):
-        assert _json(x.transpose([1, 0])) == {"$x/transpose": [[1, 0]]}
+        assert inspect_ir(x.transpose([1, 0])) == ('GET', '$x/transpose', [1, 0])
 
 
 class TestMultiNodeGraph:
@@ -326,15 +325,15 @@ class TestMultiNodeGraph:
         assert isinstance(builder.build(), TensorGraph)
 
 
-@pytest.mark.parametrize("op_fn,expected_json", [
-    (lambda x, y: x + y,        {"$x/add":    {"r": {"$y": []}}}),
-    (lambda x, y: x @ y,        {"$x/matmul": {"r": {"$y": []}}}),
-    (lambda x, _: x.transpose([1, 0]), {"$x/transpose": [[1, 0]]}),
+@pytest.mark.parametrize("op_fn,expected", [
+    (lambda x, y: x + y, ("POST", "$x/add", {"r": ("ID", "y")})),
+    (lambda x, y: x @ y, ("POST", "$x/matmul", {"r": ("ID", "y")})),
+    (lambda x, _: x.transpose([1, 0]), ("GET", "$x/transpose", [1, 0])),
 ])
-def test_symbolic_form_unchanged_outside_builder(op_fn, expected_json):
+def test_symbolic_form_unchanged_outside_builder(op_fn, expected):
     x = _make_tensor("x")
     y = _make_tensor("y")
-    assert _json(op_fn(x, y)) == expected_json
+    assert inspect_ir(op_fn(x, y)) == expected
 
 
 def test_add_and_transpose_are_recorded_by_the_active_builder():
@@ -362,18 +361,6 @@ def test_div_and_logical_operations_are_not_captured():
     assert isinstance(conjunction, tc.Tensor)
     assert graph.nodes == []
     assert graph.outputs == []
-
-
-def test_inactive_supported_operations_preserve_return_types_without_records():
-    x = _make_tensor("x")
-    y = _make_tensor("y")
-
-    results = [x + y, x - y, x * y, x @ y, x.transpose([1, 0])]
-    mean = x.mean(axes=[0], keepdims=False)
-
-    assert get_active_builder() is None
-    assert all(isinstance(result, tc.Tensor) for result in results)
-    assert isinstance(mean, tc.state.Scalar)
 
 
 def test_active_typed_transpose_rejects_runtime_permutation_through_recorder():

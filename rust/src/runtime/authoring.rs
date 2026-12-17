@@ -1,142 +1,85 @@
-//! Normalize Python State composition directly; collection leaves delegate their
-//! foreign schema/payload to the owning State/Collection codec with its capability.
-use get_size::GetSize;
+//! Normalize Python State composition and delegate native collection construction.
+
+use futures::TryStreamExt;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyString, PyTuple};
-use tc_error::{TCError, TCResult};
+use tc_collection::{Collection, StorageContext};
+use tc_error::TCError;
+use tc_state::State;
 
-use crate::codec::{Budget, Decoder, ScalarHandle};
-use crate::{BoundRequest, State};
-use super::types::PyStateHandle;
+use crate::native::{
+    Budget, Error,
+    input::{self, Node},
+};
 
-fn input(error: impl std::fmt::Display) -> TCError {
-    TCError::bad_request(error.to_string())
+pub(super) fn input_error(error: Error) -> PyErr {
+    match error {
+        Error::Budget => super::tc_error(super::body_too_large()),
+        Error::Message(message) => super::tc_error(TCError::bad_request(message)),
+        Error::Python(error) => error,
+    }
 }
 
-pub(super) async fn into_state(
+pub(super) async fn into_state<Txn: StorageContext>(
     raw: Py<PyAny>,
-    request: &mut BoundRequest,
+    txn: &Txn,
     budget: &Budget,
     remaining: usize,
-) -> TCResult<State> {
-    budget.charge(std::mem::size_of::<State>()).map_err(input)?;
-    enum Node {
-        Scalar(tc_ir::Scalar),
-        Native(Py<PyAny>),
-        Map(Vec<(String, Py<PyAny>)>),
-        Tuple(Vec<Py<PyAny>>),
-        Collection(Py<PyAny>),
-    }
+) -> PyResult<State<Txn>> {
+    budget
+        .charge(size_of::<State<Txn>>())
+        .map_err(input_error)?;
 
-    let node = Python::attach(|py| -> PyResult<Node> {
-        let value = raw.bind(py);
-        if let Ok(handle) = value.extract::<PyRef<'_, ScalarHandle>>() {
-            budget.charge(handle.inner.get_size())?;
-            return Ok(Node::Scalar(handle.inner.clone()));
-        }
-
-        if value.is_instance_of::<PyStateHandle>() {
-            return Ok(Node::Native(raw));
-        }
-
-        if let Ok(map) = value.cast::<PyDict>() {
-            budget.charge(
-                map.len()
-                    .saturating_mul(std::mem::size_of::<(String, Py<PyAny>)>()),
-            )?;
-
-            let mut entries = Vec::with_capacity(map.len());
-            for (key, value) in map.iter() {
-                let key = key.cast::<PyString>()?.to_str()?;
-                budget.charge(key.len())?;
-                entries.push((key.to_owned(), value.unbind()));
-            }
-
-            return Ok(Node::Map(entries));
-        }
-
-        if let Ok(list) = value.cast::<PyList>() {
-            budget.charge(list.len().saturating_mul(std::mem::size_of::<Py<PyAny>>()))?;
-            return Ok(Node::Tuple(list.iter().map(Bound::unbind).collect()));
-        }
-
-        if let Ok(list) = value.cast::<PyTuple>() {
-            budget.charge(list.len().saturating_mul(std::mem::size_of::<Py<PyAny>>()))?;
-            return Ok(Node::Tuple(list.iter().map(Bound::unbind).collect()));
-        }
-
-        let collection = py
-            .import("tinychain.state.collection")?
-            .getattr("Collection")?;
-
-        if value.is_instance(&collection)? {
-            return Ok(Node::Collection(value.getattr("_form")?.unbind()));
-        }
-
-        Err(pyo3::exceptions::PyTypeError::new_err(
-            "expected normalized State authoring data",
-        ))
-    })
-    .map_err(input)?;
+    let node =
+        Python::attach(|py| input::node(raw.bind(py), budget, remaining)).map_err(input_error)?;
 
     Ok(match node {
-        Node::Native(value) => {
-            let state = Python::attach(|py| {
-                value
-                    .bind(py)
-                    .extract::<PyRef<'_, PyStateHandle>>()?
-                    .retain_state(request)
-            })
-            .map_err(input)?
-            .ok_or_else(|| input("expected a retained native State"))?;
+        Node::Scalar(value) => State::from(value),
+        // Keep Tensor dtype dispatch out of the recursive authoring frame.
+        Node::Tensor(tensor) => {
+            let tensor = Box::pin(tensor.into_tensor(txn))
+                .await
+                .map_err(super::tc_error)?;
 
-            if !state.within_depth(remaining) {
-                return Err(input("State composition exceeds nesting limit"));
-            }
-
-            state
+            State::Collection(tensor.into())
         }
-        Node::Scalar(value) => {
-            if !value.within_depth(remaining) {
-                return Err(input("Scalar composition exceeds nesting limit"));
-            }
-
-            State::from(value)
-        }
-        Node::Map(children) => {
-            let child_depth = remaining
-                .checked_sub(1)
-                .ok_or_else(|| input("State composition exceeds nesting limit"))?;
-
+        Node::Map(mut children) => {
             let mut map = tc_ir::Map::new();
-            for (key, value) in children {
-                let key = key.parse().map_err(input)?;
-                let value = Box::pin(into_state(value, request, budget, child_depth)).await?;
-                map.insert(key, value);
+            while let Some(key) = children.pop_front() {
+                let entry = Python::attach(|py| input::map_entry(&mut map, key.bind(py), budget))
+                    .map_err(input_error)?;
+
+                let value = children.pop_front().expect("snapshotted map entry");
+                let value = Box::pin(into_state(value, txn, budget, remaining - 1)).await?;
+                entry.insert(value);
             }
 
             State::from(map)
         }
         Node::Tuple(children) => {
-            let child_depth = remaining
-                .checked_sub(1)
-                .ok_or_else(|| input("State composition exceeds nesting limit"))?;
-
             let mut values = Vec::with_capacity(children.len());
             for value in children {
-                values.push(Box::pin(into_state(value, request, budget, child_depth)).await?);
+                values.push(Box::pin(into_state(value, txn, budget, remaining - 1)).await?);
             }
 
             State::from(values)
         }
-        Node::Collection(payload) => {
-            let mut decoder = Decoder::new(payload, budget.clone());
-            let state = tc_state::decode_state(request.txn().clone(), &mut decoder, remaining)
-                .await
-                .map_err(input)?;
+        Node::Rows(rows) => {
+            let class = rows.class;
+            let (schema, rows) = rows.into_parts(budget.clone());
+            let mut failure = None;
+            let rows = rows.map_err(|error| match error {
+                Error::Budget => super::body_too_large(),
+                Error::Python(error) => {
+                    failure = Some(error);
+                    TCError::bad_request("row conversion failed")
+                }
+                Error::Message(message) => TCError::bad_request(message),
+            });
 
-            decoder.finish().map_err(input)?;
-            state
+            Box::pin(Collection::from_rows(txn, class, schema, rows))
+                .await
+                .map(State::from)
+                .map_err(|error| failure.unwrap_or_else(|| super::tc_error(error)))?
         }
     })
 }

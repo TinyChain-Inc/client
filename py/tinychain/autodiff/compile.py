@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import Mapping
 
 from ..collection.tensor import Tensor
-from ..state import PostOpDef, Scalar, id as state_id, tuple_of
+from ..state import PostOpDef, Scalar, State, Tuple, id as state_id
 from ..state._ops import subject_of
 from .graph import (
     AddOperator,
@@ -54,7 +54,7 @@ def compile_derivative_program(
     _validate_program(program)
 
     produced_ids: set[str] = set()
-    form: list[tuple[str, Scalar]] = []
+    form: list[tuple[str, State]] = []
     values: dict[str, Scalar] = {}
     free_inputs: list[str] = []
     reserved_params = set(_free_input_ids(program))
@@ -96,7 +96,7 @@ def compile_derivative_program(
                 free_inputs.append(value_id)
         result_values.append(values[value_id])
 
-    form.append(("result", tuple_of(result_values)))
+    form.append(("result", Tuple(result_values)))
     return CompiledDerivativeProgram(
         params=tuple(dict.fromkeys([*free_inputs, *shape_params])),
         results=tuple(result_ids),

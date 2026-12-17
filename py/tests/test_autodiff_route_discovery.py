@@ -396,7 +396,7 @@ def test_remote_authority_route_discovery_preserves_local_metadata_behavior(
     def forbidden_behavior(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("remote discovery must not execute, fetch, compile, or install")
 
-    monkeypatch.setattr("tinychain.host.requests.request", forbidden_behavior)
+    monkeypatch.setattr("tinychain.host.Host.request", forbidden_behavior)
     monkeypatch.setattr("tinychain.library.compile_ir", forbidden_behavior)
     monkeypatch.setattr("tinychain.library.install", forbidden_behavior)
     monkeypatch.setattr(tc, "execute", forbidden_behavior)
@@ -436,7 +436,7 @@ def test_remote_installed_route_discovery_uses_instance_metadata_mapping(
     def forbidden_behavior(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("remote discovery must not execute, fetch, compile, or install")
 
-    monkeypatch.setattr("tinychain.host.requests.request", forbidden_behavior)
+    monkeypatch.setattr("tinychain.host.Host.request", forbidden_behavior)
     monkeypatch.setattr("tinychain.library.compile_ir", forbidden_behavior)
     monkeypatch.setattr("tinychain.library.install", forbidden_behavior)
     monkeypatch.setattr(tc, "execute", forbidden_behavior)

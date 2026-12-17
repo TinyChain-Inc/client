@@ -34,10 +34,9 @@ client directory rather than expanding this top-level guide.
 
 - Update the affected client README when behavior, configuration, or API shape
   changes.
-- Keep examples aligned with production behavior and avoid stale fallback
-  guidance. Python Service ownership and support status belong in
-  [SERVICE_PARITY.md](py/SERVICE_PARITY.md); preserve owner-targeted selection
-  writes and runtime rejection of mutations through returned views.
+- Keep examples aligned with production behavior. Preserve owner-targeted
+  selection writes and runtime rejection of mutations through returned views.
+  See the [Python Service example](py/examples/service.md).
 
 ## Rights and licensing
 

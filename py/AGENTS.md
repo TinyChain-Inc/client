@@ -25,7 +25,7 @@ transaction lifecycle, storage, replication, or application compatibility.
   call-site typing only. Never persist request descriptors or transport headers
   in a Library definition. A returned Python mapping is one map value; only
   explicit lexical Context bindings introduce operation providers.
-- PyO3 local calls pass native State handles without serialization. HTTP encodes
+- PyO3 local calls return native result handles without serialization. HTTP encodes
   once. Response materialization is one recursive projection and leaves
   collection streams lazy.
 - The client never exposes transaction IDs or selects commit/rollback. It
@@ -54,9 +54,7 @@ Run `python -m pytest py/tests` for Python changes. Changes to the local backend
 also require building/importing `tinychain_local` from `client/rust`; tests must
 not skip by falling back to another transport.
 
-Keep [README.md](README.md) user-focused,
-[DESIGN_AUTOGRAPH.md](DESIGN_AUTOGRAPH.md) limited to implemented lowering, and
-[CLASS_PARITY.md](CLASS_PARITY.md) limited to the stable Class authoring
-contract. [SERVICE_PARITY.md](SERVICE_PARITY.md) owns Service declarations,
-selection-write behavior, supported members, and their validation fixtures.
-Future work belongs in a roadmap.
+Keep [README.md](README.md) user-focused and
+[DESIGN_AUTOGRAPH.md](DESIGN_AUTOGRAPH.md) limited to implemented lowering.
+Use the [Service example](examples/service.md) for Service declarations and
+selection writes. Future work belongs in a roadmap.

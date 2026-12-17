@@ -4,6 +4,7 @@ import pathlib
 
 import tinychain as tc
 import tinychain.testing as tc_testing
+
 from .support import install_token, require_cargo
 
 
@@ -175,7 +176,7 @@ def test_op_reflection_analysis(tmp_path: pathlib.Path) -> None:
                     data_dir=tmp_path,
                     token=token,
                 )
-                assert resp.status == 204
+                assert resp is None
 
             with tc.backend(kernel):
                 depth_leaf = tc_testing.run_with_timeout(20, lambda: c.cyclomatic_depth(op=leaf_op))

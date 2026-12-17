@@ -32,11 +32,9 @@ from tinychain.autodiff import (
 from tinychain.autodiff.finalize import finalize_typed_graph
 from tinychain.autodiff.generate import generate as generate_program
 from tinychain.autodiff.vjp import default_vjp_registry
+
 from tests.autodiff_execution import NumpyAutodiffDispatcher
-
-
-def _json(value: object) -> object:
-    return tc.state.form_of(value).to_json()
+from .support import inspect_ir
 
 
 def _symbolic_tensor(name: str) -> tc.Tensor:
@@ -78,9 +76,20 @@ def test_typed_tracing_module_boundaries_support_build_and_vjp() -> None:
 def test_input_creates_named_symbolic_tensor() -> None:
     with TensorGraphBuilder() as trace:
         value = trace.input("features", dtype="f32", shape=(2, "D"))
+        f32 = str(tc.URI(tc.state.F32))
+        u64 = str(tc.URI(tc.U64))
+        assert value.type_spec.params == {"dtype": f32, "shape": (2, "D")}
+        assert value.transpose([1, 0]).type_spec.params == {"dtype": f32, "shape": ("D", 2)}
+        cast = value.cast(tc.uri(tc.U64))
+        assert cast.type_spec.params == {"dtype": u64, "shape": (2, "D")}
+        assert cast.reshape(tc.Tuple([6])).type_spec.params == {"dtype": u64, "shape": (6,)}
+        assert cast.reshape(value.shape).type_spec.params == {"dtype": u64}
+        with pytest.raises(TypeError):
+            iter(value)
 
     assert isinstance(value, tc.Tensor)
-    assert _json(value) == {"$features": []}
+    assert inspect_ir(value) == ('ID', 'features')
+    assert value.type_spec.params == {}
 
 
 def test_input_ids_and_metadata_preserve_declaration_order() -> None:
@@ -167,6 +176,22 @@ def test_typed_mul_preserves_repeated_input_identity() -> None:
     assert node.output_typespec == {"dtype": "f64", "shape": [2, 3]}
 
 
+def test_reflected_arithmetic_records_the_tensor_receiver_once() -> None:
+    with TensorGraphBuilder() as trace:
+        x = trace.input("x", dtype="f32", shape=(2, 3))
+        scale = tc.Number(2)
+        scaled = scale * x
+        output = 1 + scaled
+
+    mul, add = trace.build().nodes
+    assert isinstance(mul.operator, MulOperator)
+    assert mul.input_value_ids == [trace.value_id(x), trace.value_id(scale)]
+    assert isinstance(add.operator, AddOperator)
+    assert add.input_value_ids[0] == mul.output_value_id
+    assert add.output_value_id == trace.value_id(output)
+    _assert_category("missing_dtype_metadata", lambda: trace.build(outputs=output))
+
+
 @pytest.mark.parametrize(
     ("axes", "keepdims", "expected_axes", "expected_shape"),
     [([-1, 0], False, [2, 0], [3]), ([0, 2], True, [0, 2], [1, 3, 1]), ([0, 1, 2], False, [0, 1, 2], [])],
@@ -179,6 +204,7 @@ def test_typed_mean_normalizes_metadata(axes, keepdims, expected_axes, expected_
     node = trace.build(outputs=output).nodes[0]
     assert isinstance(node.operator, MeanOperator)
     assert node.op_params == {"axes": expected_axes, "keepdims": keepdims}
+    assert inspect_ir(output)[2]["axes"] == expected_axes
     assert node.output_typespec == {"dtype": "f64", "shape": expected_shape}
 
 
@@ -251,7 +277,7 @@ def test_typed_transpose_rejects_non_integer_axes(permutation: list[object]) -> 
 
 
 def test_typed_transpose_rejects_runtime_permutation_categorically() -> None:
-    permutation = tc.state.tuple_of([1, 0])
+    permutation = tc.Tuple([1, 0])
 
     def perform() -> None:
         with TensorGraphBuilder() as trace:
@@ -406,31 +432,24 @@ def test_capture_registry_vjp_registry_parity_with_explicit_classification() -> 
 @pytest.mark.parametrize(
     ("operation", "expected"),
     [
-        (lambda x, y: x - y, {"$x/sub": {"r": {"$y": []}}}),
-        (lambda x, y: x * y, {"$x/mul": {"r": {"$y": []}}}),
-        (lambda x, y: x.mean([0, 1]), {"$x/mean": {"axes": [0, 1]}}),
-        (lambda x, y: x @ y, {"$x/matmul": {"r": {"$y": []}}}),
-        (lambda x, y: x + y, {"$x/add": {"r": {"$y": []}}}),
-        (lambda x, y: x.transpose([1, 0]), {"$x/transpose": [[1, 0]]}),
+        (lambda x, y: x - y, ("POST", "$x/sub", {"r": ("ID", "y")})),
+        (lambda x, y: x * y, ("POST", "$x/mul", {"r": ("ID", "y")})),
+        (lambda x, y: x.mean([0, 1]), ("POST", "$x/mean", {"axes": [0, 1]})),
+        (lambda x, y: x @ y, ("POST", "$x/matmul", {"r": ("ID", "y")})),
+        (lambda x, y: x + y, ("POST", "$x/add", {"r": ("ID", "y")})),
+        (lambda x, y: x.transpose([1, 0]), ("GET", "$x/transpose", [1, 0])),
     ],
 )
 def test_inactive_operations_preserve_symbolic_form(operation, expected) -> None:
     assert get_active_builder() is None
     result = operation(_symbolic_tensor("x"), _symbolic_tensor("y"))
-    assert _json(result) == expected
+    assert isinstance(result, tc.Tensor)
+    assert inspect_ir(result) == expected
     assert get_active_builder() is None
 
 
-def test_inactive_mean_return_type_and_transpose_operation() -> None:
-    x = _symbolic_tensor("x")
-    mean = x.mean([0, 1])
-    transposed = x.transpose([1, 0])
-    assert isinstance(mean, tc.state.Scalar)
-    assert _json(transposed) == {"$x/transpose": [[1, 0]]}
-
-
 def test_inactive_transpose_allows_runtime_permutation() -> None:
-    result = _symbolic_tensor("x").transpose(tc.state.tuple_of([1, 0]))
+    result = _symbolic_tensor("x").transpose(tc.Tuple([1, 0]))
     assert isinstance(result, tc.Tensor)
     assert get_active_builder() is None
 
@@ -491,7 +510,7 @@ def test_mixed_traced_dtypes_fail() -> None:
     [
         (None, (2, 3), "unsupported_reduction"),
         ([2], (2, 3), "reduction_shape_mismatch"),
-        ([0, 0], (2, 3), "reduction_shape_mismatch"),
+        ([0, -2], (2, 3), "reduction_shape_mismatch"),
         (["0"], (2, 3), "reduction_shape_mismatch"),
         ([0], ("N", 3), "unresolved_symbolic_shape"),
     ],
@@ -647,13 +666,13 @@ def test_autodiff_owns_lexical_bindings_for_chained_transpose():
     assert [type(node.operator) for node in graph.nodes] == [TransposeOperator, TransposeOperator, AddOperator]
     assert graph.nodes[1].input_value_ids == [graph.nodes[0].output_value_id]
     assert graph.nodes[2].input_value_ids[0] == graph.nodes[1].output_value_id
-    assert _json(output) == {"$_tmp1/add": {"r": {"$x": []}}}
+    assert inspect_ir(output) == ('POST', '$_tmp1/add', {'r': ('ID', 'x')})
 
 
 def test_autodiff_intermediate_names_do_not_shadow_inputs():
     with TensorGraphBuilder() as trace:
         source = trace.input("_tmp0", dtype="f64", shape=(2, 3))
         result = source.transpose([1, 0]).transpose([1, 0])
-    assert _json(result) == {"$_tmp1/transpose": [[1, 0]]}
+    assert inspect_ir(result) == ('GET', '$_tmp1/transpose', [1, 0])
     nodes = trace.build(outputs=result).nodes
     assert nodes[1].input_value_ids == [nodes[0].output_value_id]

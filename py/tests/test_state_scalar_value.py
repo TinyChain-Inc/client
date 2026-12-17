@@ -1,11 +1,11 @@
-import json
-
 import pytest
 
 import tinychain as tc
 
+from .support import inspect_ir
 
-@pytest.mark.parametrize("literal", [{}, {"value": 7}, [], [7]])
+
+@pytest.mark.parametrize("literal", [{}, {"value": 7}, [], [7], tc.Tuple[tc.Value]([7])])
 @pytest.mark.parametrize("control", ["cond", "while"])
 def test_control_result_typing_preserves_reference(literal, control):
     boxed = tc.state.autobox(literal)
@@ -17,10 +17,10 @@ def test_control_result_typing_preserves_reference(literal, control):
 
     result = tc.state.autobox(reference)
     assert type(result) is type(boxed)
+    assert tc.uri(result) == tc.uri(boxed)
     assert tc.state.form_of(result) is reference
-
-    decoded = tc.state.Scalar.from_json(result.to_json())
-    assert isinstance(tc.state.form_of(decoded), type(reference))
+    with pytest.raises(TypeError):
+        iter(result)
 
     with pytest.raises(TypeError, match="lexical Context"):
         result.len()
@@ -33,109 +33,73 @@ def test_control_result_typing_preserves_reference(literal, control):
     assert tc.state.form_of(length).subject == f"${name}/len"
 
 
-@pytest.mark.parametrize("items", [[], [1], [1, 2], [1, 2, 3], [[1, 2], [3]]])
-def test_explicit_value_tuples_preserve_scalar_kind_and_materialize_as_lists(items):
-    from tinychain.codec import decode_payload
+@pytest.mark.parametrize("form", ["value", "typed", "boxed"])
+def test_map_and_tuple_literal_iteration_helpers(form):
+    mapping = {"a": 1, "b": 2}
+    elements = [1, "x", True]
+    if form == "value":
+        m, t = tc.Map(mapping), tc.Tuple(elements)
+    elif form == "typed":
+        m, t = tc.Map[tc.Number](mapping), tc.Tuple[tc.Value](elements)
+    else:
+        m, t = tc.state.autobox(tc.Map(mapping)), tc.state.autobox(tc.Tuple(elements))
 
-    payload = {str(tc.URI(tc.state.value.Tuple)): items}
-    scalar = tc.state.Scalar.from_json(payload)
-    assert isinstance(tc.state.form_of(scalar), tc.state.value.Tuple)
-    assert decode_payload(payload) == items
-    assert decode_payload({"row": payload}) == {"row": items}
-    with pytest.raises(ValueError):
-        tc.state.TCRef.from_json(payload)
-
-
-def test_explicit_literal_links_preserve_reserved_paths():
-    from tinychain.codec import decode_payload
-
-    for cls in (tc.state.value.Tuple, tc.state.OpDef, tc.state.TCRef):
-        path = str(tc.URI(cls))
-        payload = {str(tc.URI(tc.state.Link)): path}
-        scalar = tc.state.Scalar.from_json(payload)
-        assert isinstance(tc.state.form_of(scalar), tc.state.Link)
-        assert decode_payload(payload) == path
-
-
-def test_value_bool_decodes_as_number():
-    b = tc.Number(True)
-    assert tc.state.Value.from_json(b.to_json()).to_json() == b.to_json()
-    assert isinstance(tc.state.Value.from_json(True), tc.Number)
-    assert isinstance(tc.state.Value.from_json(1), tc.Number)
-
-
-def test_value_map_and_tuple_roundtrip():
-    value = tc.Map(
-        {
-            "dtype": "f32",
-            "encoding": {"signed": True, "bits": 16},
-            "shape": ["N", "D"],
-        }
-    )
-
-    decoded = tc.state.Value.from_json(value.to_json())
-    assert decoded.to_json() == value.to_json()
-
-
-def test_value_subtype_constructors_and_from_json_types():
-    assert isinstance(tc.Number(3), tc.Number)
-    assert isinstance(tc.Number(False), tc.Number)
-    assert isinstance(tc.Map({"x": 1}), tc.Map)
-    assert isinstance(tc.Tuple([1, 2]), tc.Tuple)
-
-    assert isinstance(tc.state.Value.from_json(None), tc.state.Null)
-    assert isinstance(tc.state.Value.from_json(3), tc.Number)
-    assert isinstance(tc.state.Value.from_json(True), tc.Number)
-    assert isinstance(tc.state.Value.from_json({"x": 1}), tc.Map)
-    assert isinstance(tc.state.Value.from_json([1, 2]), tc.Tuple)
-
-
-def test_map_and_tuple_literal_iteration_helpers():
-    m = tc.Map({"a": 1, "b": 2})
     assert list(m) == ["a", "b"]
-    assert [k for k, _ in m.items()] == ["a", "b"]
+    assert list(m.keys()) == list(mapping)
+    assert [inspect_ir(value) for value in m.values()] == list(mapping.values())
+    assert [(key, inspect_ir(value)) for key, value in m.items()] == list(mapping.items())
+    assert {key: inspect_ir(value) for key, value in dict(m).items()} == mapping
+    assert [inspect_ir(value) for value in t] == elements
+    assert inspect_ir(t[-2]) == 'x'
+    assert inspect_ir(t[-2:]) == ["x", True]
+    assert tc.uri(t + t) == tc.uri(t)
+    assert tc.uri(t + tc.Tuple([])) == tc.uri(tc.Tuple)
+    with pytest.raises(ValueError):
+        t[0.5:2]
 
-    t = tc.Tuple([1, "x", True])
-    assert len(t) == 3
-    assert [type(v).__name__ for v in t] == ["Number", "String", "Number"]
+    if form == "value":
+        assert len(t) == 3
+        with pytest.raises(KeyError):
+            m["missing"]
+    with pytest.raises(IndexError):
+        t[len(elements)]
 
 
-def test_scalar_roundtrip_nested_map_and_tuple():
-    scalar = tc.state.Scalar.from_json({
-        "dtype": "f32",
-        "encoding": {"fixed_point": {"signed": True, "bits": 16, "scale_pow2": -8}},
-        "shape": ["N", "D"],
-    })
-    decoded = tc.state.Scalar.from_json(scalar.to_json())
-    assert decoded.to_json() == scalar.to_json()
+def test_symbolic_truth_requires_control_flow():
+    with pytest.raises(TypeError):
+        bool(tc.state.id("x"))
+    assert bool(tc.Bool(True))
+    assert not tc.Tuple([])
+
+    for kind in (tc.BTree, tc.Table):
+        left = tc.state.scalar_for_hint("left", kind)
+        right = tc.state.scalar_for_hint("right", kind)
+        with pytest.raises(TypeError):
+            left == right
+        with pytest.raises(TypeError):
+            left != right
 
 
-def test_scalar_opref_encoding_get_put_post_delete():
+def test_literal_comparisons_respect_value_types():
+    assert tc.String("abc") == "abc"
+    ordered = tc.String("abc") < tc.String("abcd")
+    assert isinstance(ordered, tc.Bool) and ordered
+    assert tc.Link("/example") != tc.String("/example")
+    assert tc.Bytes(b"abc") == b"abc"
+    assert tc.Null().eq(None)
+    assert tc.Value(3) == tc.F64(3)
+    assert tc.Tuple[tc.Value]([1, 2]) == tc.Tuple([1, 2])
+
+
+def test_scalar_method_handles_build_typed_refs():
     subject = tc.URI("lib", "acme", "foo", "1.0.0").path
-    get = tc.state.Get(subject)(tc.state.Null()).to_json()
-    assert get == {subject: [None]}
-
-    put = tc.state.Put(subject)(tc.String("k"), tc.Number(3)).to_json()
-    assert put == {
-        subject: [
-            "k",
-            3,
-        ]
-    }
-
     matmul = tc.URI("class", "tinychain", "numeric", "0.1.0", "matmul").path
-    post = tc.state.Post(matmul)({"transpose_a": tc.Number(False)}).to_json()
-    assert post == {
-        matmul: {"transpose_a": False}
-    }
-
-    delete = tc.state.Delete(subject)(tc.String("k")).to_json()
-    assert delete == {
-        tc.URI("state", "scalar", "ref", "op", "delete").path: [
-            subject,
-            "k",
-        ]
-    }
+    assert inspect_ir(tc.state.Get(subject)(tc.state.Null())) == ("GET", subject, None)
+    assert inspect_ir(tc.state.Put(subject)(tc.String("k"), tc.Number(3))) == ("PUT", subject, ["k", 3])
+    assert inspect_ir(tc.state.Post(matmul)({"transpose_a": tc.Number(False)})) == (
+        "POST", matmul, {"transpose_a": False},
+    )
+    assert inspect_ir(tc.state.Delete(subject)(tc.String("k"))) == ("DELETE", subject, "k")
 
 
 def test_scalar_method_handles_have_distinct_hashes_and_typed_args():
@@ -144,61 +108,26 @@ def test_scalar_method_handles_have_distinct_hashes_and_typed_args():
     assert hash(tc.state.Get(subject)) != hash(tc.state.Put(subject))
     assert hash(tc.state.Post(subject)) != hash(tc.state.Delete(subject))
 
-    with pytest.raises(TypeError, match="Get expects key to be a Value"):
-        tc.state.Get(subject)(tc.state.id("k"))
+    for verb in (tc.state.Get, tc.state.Delete):
+        with pytest.raises(TypeError):
+            verb(subject)(tc.state.id("k"))
 
-    with pytest.raises(TypeError, match="Delete expects key to be a Value"):
-        tc.state.Delete(subject)(tc.state.id("k"))
+    tensor = tc.Tensor(tc.state.IdRef("x"))
+    with pytest.raises(TypeError):
+        tc.state.Put(subject)(tensor, tc.Number(1))
 
-    with pytest.raises(TypeError, match="Put expects key to be State"):
-        tc.state.Put(subject)("k", tc.Number(1))
-
-    with pytest.raises(TypeError, match="Post expects params to be a map of State values"):
+    with pytest.raises(TypeError):
         tc.state.Post(subject)({"x": 1})
 
-
-def test_scalar_walk_and_opdef_roundtrip():
-    scalar = tc.state.Scalar.from_json({"a": 1, "b": {"c": 2}})
-    refs = [
-        tc.state.form_of(node)
-        for node in scalar_op_walk(scalar)
-        if isinstance(tc.state.form_of(node), tc.state.TCRef)
-    ]
-    assert refs == []
-
-    op = tc.state.PostOpDef([("x", 3)])
-    encoded = op.to_json()
-    decoded = tc.state.OpDef.from_json(encoded)
-    assert decoded.to_json() == encoded
-
-    scalar_op = tc.state.Scalar.from_json(encoded)
-    scalar_op_form = tc.state.form_of(scalar_op)
-    assert isinstance(scalar_op_form, tc.state.OpDef)
-    walked = [s for s in scalar_op_form.walk_scalars()]
-    assert len(walked) == 1
+    assert inspect_ir(tc.state.Put(subject)(tc.String("k"), tensor)) == ("PUT", subject, ["k", ("ID", "x")])
+    assert inspect_ir(tc.state.Post(subject)({"x": tensor})) == ("POST", subject, {"x": ("ID", "x")})
 
 
-def scalar_op_walk(root: tc.state.Scalar):
-    stack = [root]
-    while stack:
-        node = stack.pop()
-        node_form = tc.state.form_of(node)
-        if isinstance(node_form, dict):
-            for value in reversed(list(node_form.values())):
-                stack.append(value)
-        elif isinstance(node_form, (list, tuple)):
-            for value in reversed(list(node_form)):
-                stack.append(value)
-        yield node
-
-
-def test_scalar_tcref_id_roundtrip():
-    scalar = tc.state.Scalar(tc.state.TCRef.from_json({"$foo": []}))
-    encoded = scalar.to_json()
-    assert encoded == {"$foo": []}
-
-    decoded = tc.state.Scalar.from_json(encoded)
-    assert tc.state.form_of(decoded) == tc.state.form_of(scalar)
+def test_opdef_walk_leaves_collection_contents_opaque():
+    tensor = tc.Tensor.dense("u64", [2], [3, 4])
+    op = tc.state.PostOpDef([("x", {"a": 1, "b": [2, tensor]}), ("y", 5)])
+    numbers = [tc.state.form_of(item) for item in op.walk_scalars() if isinstance(item, tc.Number)]
+    assert numbers == [1, 2, 5]
 
 
 def test_number_literal_arithmetic_methods():
@@ -206,11 +135,22 @@ def test_number_literal_arithmetic_methods():
     assert tc.state.form_of(tc.Number(8) - 3) == 5
     assert tc.state.form_of(tc.Number(8) * 2) == 16
     assert tc.state.form_of(tc.Number(8) / 4) == 2
+    assert tc.state.form_of(tc.Number(5) / 2) == 2.5
+    with pytest.raises(ZeroDivisionError):
+        tc.Number(5) / 0
+    equal = tc.state.autobox(tc.F32(1)).eq(tc.I64(1))
+    greater = tc.state.autobox(tc.Number(2)).gt(tc.F32(1.5))
+    assert tc.state.form_of(tc.state.form_of(equal)) is True
+    assert tc.state.form_of(tc.state.form_of(greater)) is True
 
     assert tc.state.form_of(2 + tc.Number(8)) == 10
     assert tc.state.form_of(20 - tc.Number(8)) == 12
     assert tc.state.form_of(3 * tc.Number(8)) == 24
     assert tc.state.form_of(64 / tc.Number(8)) == 8
+
+    value = tc.F32(16_777_216) + tc.F32(1)
+    assert isinstance(value, tc.F32)
+    assert tc.state.form_of(value) == 16_777_216
 
 
 def test_number_dtype_subclasses_construct_and_validate():
@@ -250,18 +190,11 @@ def test_value_type_uri_hierarchy_is_parent_appended():
     assert tc.state.C128.__uri__.path == tc.URI(tc.state.Complex, "64").path
 
 
-def test_value_from_json_delegates_by_uri_to_concrete_subclass():
-    f32 = tc.state.Value.from_json({tc.state.F32.__uri__.path: 3.5})
-    assert isinstance(f32, tc.state.F32)
-    assert tc.state.form_of(f32) == 3.5
-
-    c128 = tc.state.Value.from_json({tc.state.C128.__uri__.path: [2, 1]})
-    assert isinstance(c128, tc.state.C128)
-    assert tc.state.form_of(c128) == (2 + 1j)
-
-    u64 = tc.state.Value.from_json({tc.state.U64.__uri__.path: 7})
-    assert isinstance(u64, tc.state.U64)
-    assert tc.state.form_of(u64) == 7
+def test_link_literals_validate_the_scheme():
+    link = tc.state.autobox(tc.URI("lib", "acme", "foo", "1.0.0"))
+    assert tc.state.subject_of(link) == "/lib/acme/foo/1.0.0"
+    with pytest.raises(ValueError):
+        tc.Link("ftp://example.com/x")
 
 
 def test_number_deferred_arithmetic_builds_oprefs():
@@ -291,10 +224,8 @@ def test_number_deferred_arithmetic_builds_oprefs():
         assert sub.op.subject.endswith("/sub")
         assert mul.op.subject.endswith("/mul")
         assert div.op.subject.endswith("/div")
-        assert add.op.args == {"r": 2}
-        assert sub.op.args == {"r": 2}
-        assert mul.op.args == {"r": 2}
-        assert div.op.args == {"r": 2}
+        for expr in (add, sub, mul, div):
+            assert inspect_ir(expr) == ('POST', expr.op.subject, {'r': 2})
 
 
 def test_state_rejects_context_instance_state() -> None:
@@ -312,11 +243,26 @@ def test_reduce_infers_item_binding_name_from_reducer_inputs():
         items = tc.state.autobox([1])
         cxt.bind("items", items)
         reduced = items.reduce(op=op, value={})
-    payload = reduced.to_json()
-    (subject, params), = payload.items()
+    method, subject, params = inspect_ir(reduced)
+    assert method == "POST"
 
     assert subject.endswith("/reduce")
     assert params["item_name"] == "x"
+
+
+def test_reduce_infers_item_from_native_arguments_with_control_binders():
+    from tinychain.state.scalar.reduce import infer_reduce_item_name
+
+    callback = tc.state.PostOpDef([
+        ("local", tc.state.GetOpRef("$bound/read", tc.state.GetOpRef("$row/read"))),
+    ])
+    reducer = tc.state.PostOpDef([
+        ("capture", tc.state.IdRef("external")),
+        ("payload", tc.state.Scalar({"$external/read": 1})),
+        ("result", tc.state.ForEach(tc.state.autobox([1]), tc.state.autobox(callback), "bound")),
+    ])
+
+    assert infer_reduce_item_name(reducer, {}) == "row"
 
 
 @pytest.mark.parametrize("item_name", ["", "bad name", "bad/name"])
@@ -360,11 +306,28 @@ def test_autobox_numpy_array_to_tensor_state():
     import numpy as np
 
     matrix = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float32)
-    boxed = tc.state.autobox(matrix)
+    boxed = tc.state.autobox(matrix.T)
 
     assert isinstance(boxed, tc.Tensor)
-    encoded = boxed.to_json()
-    assert encoded == {
-        tc.URI(tc.Tensor).path: [[tc.URI(tc.Number, "float", "32").path, list(matrix.shape)], [1.0, 2.0, 3.0, 4.0]]
-    }
-    assert isinstance(json.dumps(encoded), str)
+    assert boxed.dtype == str(tc.URI(tc.state.F32))
+    assert boxed.shape == [2, 2]
+    assert tc.state.form_of(boxed)[1] == (1.0, 3.0, 2.0, 4.0)
+    assert tc.state.autobox(np.asarray(7)).shape == []
+
+    for dtype, number_type in ((np.complex64, tc.state.C64), (np.complex128, tc.state.C128)):
+        values = [1 + 2j, 3 - 4j]
+        boxed = tc.state.autobox(np.array(values, dtype=dtype))
+        assert boxed.schema == [str(tc.URI(number_type)), [2]]
+        assert tc.state.form_of(boxed)[1] == tuple(values)
+
+    assert tc.Tensor.dense("complex64", [1], [1j]).dtype == str(tc.URI(tc.state.C128))
+
+    def unread():
+        pytest.fail("dense Tensor input consumed before admission")
+        yield
+
+    oversized = np.broadcast_to(matrix[0, 0], (1 << 24,))
+    with pytest.raises(ValueError):
+        tc.state.autobox(oversized)
+    with pytest.raises(ValueError):
+        tc.Tensor.dense("f32", oversized.shape, unread())

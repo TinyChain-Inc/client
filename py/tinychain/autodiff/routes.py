@@ -1,16 +1,15 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, Iterable, Mapping
 
 from ..graph_reflection import TypeSpec
 from ..library import Library, _class_identity
 from ..uri import URI
-from ..serialize import serialize
 from .protocol import AutodiffError
 from .seed import FLOAT_DTYPES, SeedValidator
+
 ROUTE_DERIVATIVE_SOURCE_ARTIFACT = "artifact"
 ROUTE_DERIVATIVE_SOURCE_UNSUPPORTED = "unsupported"
 ROUTE_DERIVATIVE_SOURCE_NON_DIFFERENTIABLE = "non_differentiable"
@@ -46,8 +45,13 @@ class RouteDerivativeIdentity:
     route_uri: str
     http_method: str
 
+    def __post_init__(self) -> None:
+        for field in fields(self):
+            if not isinstance(getattr(self, field.name), str):
+                raise AutodiffError("non_differentiable_route", f"{field.name} must be a string")
+
     def to_dict(self) -> dict[str, object]:
-        return serialize(self)
+        return {field.name: getattr(self, field.name) for field in fields(self)}
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> RouteDerivativeIdentity:
@@ -130,10 +134,9 @@ class RouteDerivativeMetadata:
                 "non_differentiable_route",
                 f"{self.source_kind!r} route metadata cannot be marked differentiable",
             )
-        _validate_json_compatible(self.to_dict(), "RouteDerivativeMetadata")
 
     def to_dict(self) -> dict[str, object]:
-        payload: dict[str, object] = {
+        return {
             "source_kind": self.source_kind,
             "is_pure": self.is_pure,
             "is_differentiable": self.is_differentiable,
@@ -150,8 +153,6 @@ class RouteDerivativeMetadata:
             "artifact_source_route": self.artifact_source_route,
             "artifact_visibility": self.artifact_visibility,
         }
-        _validate_json_compatible(payload, "RouteDerivativeMetadata")
-        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> RouteDerivativeMetadata:
@@ -211,10 +212,9 @@ class RouteDerivativePlan:
         _require_optional_string("artifact_uri", self.artifact_uri)
         _require_optional_string("artifact_digest", self.artifact_digest)
         _require_optional_string("artifact_visibility", self.artifact_visibility)
-        _validate_json_compatible(self.to_dict(), "RouteDerivativePlan")
 
     def to_dict(self) -> dict[str, object]:
-        payload: dict[str, object] = {
+        return {
             "route_identity": self.route_identity.to_dict(),
             "requested_wrt": list(self.requested_wrt),
             "seed_contract": self.seed_contract,
@@ -224,8 +224,6 @@ class RouteDerivativePlan:
             "artifact_digest": self.artifact_digest,
             "artifact_visibility": self.artifact_visibility,
         }
-        _validate_json_compatible(payload, "RouteDerivativePlan")
-        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> RouteDerivativePlan:
@@ -454,10 +452,10 @@ def _validate_route_derivative_metadata(
         )
 
     if seed_typespec is not None:
-        output_type_spec = metadata.output_signature[0]
+        seed_type_spec = _normalize_type_spec(seed_typespec, "seed_typespec")
         SeedValidator().validate(
-            seed_typespec=_typespec_params(_normalize_type_spec(seed_typespec, "seed_typespec")),
-            output_typespec=_typespec_params(output_type_spec),
+            seed_typespec=dict(seed_type_spec.params),
+            output_typespec=dict(metadata.output_signature[0].params),
         )
 
 
@@ -527,7 +525,7 @@ def _validate_tensor_type_spec(
             "non_differentiable_route",
             f"route {identity.route_uri} derivative signatures must use tensor TypeSpec values",
         )
-    params = _typespec_params(type_spec)
+    params = type_spec.params
     if "dtype" not in params:
         raise AutodiffError(
             "missing_dtype_metadata",
@@ -562,10 +560,6 @@ def _normalize_tensor_shape(value: object) -> tuple[int, ...]:
             raise TypeError("tensor shape dimensions must be integers")
         shape.append(dimension)
     return tuple(shape)
-
-
-def _typespec_params(type_spec: TypeSpec) -> dict[str, object]:
-    return dict(type_spec.params)
 
 
 def _normalize_route_derivative_metadata(
@@ -733,13 +727,3 @@ def _string_tuple_from_mapping(data: Mapping[str, object], key: str) -> tuple[st
     if not isinstance(values, list):
         raise AutodiffError("non_differentiable_route", f"{key} must be a list")
     return _string_tuple(key, values)
-
-
-def _validate_json_compatible(payload: object, label: str) -> None:
-    try:
-        json.dumps(payload, sort_keys=True)
-    except (TypeError, ValueError) as exc:
-        raise AutodiffError(
-            "non_differentiable_route",
-            f"{label} contains non-JSON-compatible fields: {exc}",
-        ) from exc

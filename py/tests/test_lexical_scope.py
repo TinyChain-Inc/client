@@ -8,9 +8,11 @@ import pytest
 
 import tinychain as tc
 
+from .support import inspect_ir
+
 
 def _scalar(value: object) -> tc.state.Scalar:
-    return tc.state.Scalar.from_json(value)
+    return tc.state.autobox(value)
 
 
 def test_context_is_single_assignment_and_auto_binding_is_idempotent() -> None:
@@ -183,8 +185,7 @@ def test_route_mapping_keys_do_not_enter_lexical_scope() -> None:
 
     definition = tc.library.compile_ir(Valid)
     route = definition[Valid.class_id().path]["route"]
-    form = next(iter(route.values()))
-    assert form == [["result", {"supplied": 1}]]
+    assert inspect_ir(route) == ("POST", (), [("result", {"supplied": 1})])
 
 
 def test_symbolic_reducer_requires_an_explicit_item_name() -> None:
@@ -198,5 +199,5 @@ def test_symbolic_reducer_requires_an_explicit_item_name() -> None:
 
         reduced = items.reduce(op=reducer, value={}, item_name="item")
 
-    (_subject, params), = reduced.to_json().items()
+    _, _, params = inspect_ir(reduced)
     assert params["item_name"] == "item"

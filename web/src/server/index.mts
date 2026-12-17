@@ -78,7 +78,7 @@ export function createServer() {
 
   app.get("/", async (req, res, next) => {
     try {
-      const tinychainClient = await createTinyChainClientAdapter({
+      const tinychainClient = createTinyChainClientAdapter({
         runtime: "server",
         endpoint: config.endpoint,
       });

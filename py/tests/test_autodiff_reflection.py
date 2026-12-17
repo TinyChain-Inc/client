@@ -19,7 +19,7 @@ def test_tensor_typespec_to_type_spec_valid() -> None:
     typespec_dict = {"dtype": "float32", "shape": [3, 4]}
     result = tensor_typespec_to_type_spec(typespec_dict)
     assert result.class_uri == "/state/collection/tensor"
-    assert result.params == typespec_dict
+    assert result.params == {"dtype": "float32", "shape": (3, 4)}
 
 
 def test_tensor_typespec_to_type_spec_empty_params() -> None:
@@ -65,7 +65,7 @@ def test_reflect_derivative_program_single_node() -> None:
     assert refs[0].value == "v0"
     assert refs[0].output == "n0"
     assert refs[0].value_type.class_uri == "/state/collection/tensor"
-    assert refs[0].value_type.params == {"dtype": "float32", "shape": [2, 2]}
+    assert refs[0].value_type.params == {"dtype": "float32", "shape": (2, 2)}
 
 
 def test_reflect_derivative_program_multiple_nodes() -> None:

@@ -159,14 +159,12 @@ def run_demo(
             data_dir=data_dir,
             token=runtime_token,
         ) as kernel:
-            install = tc.install(
+            tc.install(
                 a,
                 wasm=wasm_path,
                 kernel=kernel,
                 token=install_token,
             )
-            if install.status != 204:
-                raise RuntimeError(f"unexpected install status {install.status}")
 
             # Idiomatic mode: one backend context, route calls auto-execute.
             with tc.backend(

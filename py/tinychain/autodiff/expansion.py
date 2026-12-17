@@ -341,11 +341,11 @@ from .protocol import AutodiffError
 from .reverse import DerivativeProgram
 from .shape import (
     Shape,
-    _normalize_mean_axes,
     check_compatible_operand_dtypes,
     check_differentiable_dtype,
     matmul_output_shape,
     mean_output_shape,
+    normalize_reduction_axes,
     shape_rank,
     typespec_ranked_shape,
 )
@@ -1003,10 +1003,10 @@ def _mean_axes(node: TensorNodeRecord) -> tuple[int, ...]:
     """Require the declared axes to normalize to every operand axis."""
     axes = node.op_params.get("axes")
     try:
-        normalized = _normalize_mean_axes(axes, _SUPPORTED_MEAN_RANK)
+        normalized = normalize_reduction_axes(axes, _SUPPORTED_MEAN_RANK)
     except AutodiffError as exc:
         raise _recategorized(node.node_id, "declared axes are malformed", exc) from exc
-    if set(normalized) != set(range(_SUPPORTED_MEAN_RANK)):
+    if len(normalized) != _SUPPORTED_MEAN_RANK:
         raise _mean_failure(
             node.node_id,
             "unsupported_reduction",
@@ -1060,7 +1060,7 @@ def _mean_output_typespec(
             f"output declares no dtype: {declared_dtype!r}",
         )
 
-    expected_shape = mean_output_shape(operand_shape, list(axes), keepdims=keepdims)
+    expected_shape = mean_output_shape(operand_shape, axes, keepdims=keepdims)
     if tuple(declared_shape) != tuple(expected_shape):
         raise _mean_failure(
             node.node_id,

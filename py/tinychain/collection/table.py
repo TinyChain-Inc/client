@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
-from ..state.collection import Collection
-from ..state.scalar import Bool, Number, Scalar, Tuple, autobox
+from ..state.collection.base import Collection, _RowCollection
+from ..state.scalar import Bool, Scalar, Tuple, _scalar_form, autobox
+from ..state.scalar.refs import TCRef
+from ..state.value import Value
 from ..uri import URI
-from .bound import Range
 from .schema import Column
 
 
@@ -39,25 +40,26 @@ class Schema:
         self.indices.append((name, column_names))
         return self
 
-    def to_json(self) -> list[object]:
+    def _form(self) -> list[object]:
         columns = [
-            [column.to_json() for column in self.key],
-            [column.to_json() for column in self.values],
+            [column._form() for column in self.key],
+            [column._form() for column in self.values],
         ]
         indices = [[name, list(index)] for name, index in self.indices]
         return [columns, indices]
 
 
-class Table(Collection):
+class Table(_RowCollection):
     """A native TinyChain Table literal, reference, or lazy view."""
 
     __uri__: URI = URI(Collection, "collection", "table")
+    _iteration_type = Tuple
 
     def __init__(self, form: object = None, rows: object = None):
         if isinstance(form, Schema):
-            schema = form.to_json()
+            schema = form._form()
             normalized_rows = _rows([] if rows is None else rows)
-            super().__init__({str(URI(Table)): [schema, normalized_rows]})
+            super().__init__((schema, normalized_rows))
             return
 
         if rows is not None:
@@ -65,23 +67,45 @@ class Table(Collection):
         super().__init__(form)
 
     @classmethod
-    def _normalize_payload(cls, payload: object) -> object:
-        return list(_payload(payload))
+    def copy_from(cls, schema: Schema, source: Collection) -> "Table":
+        """Copy native collection rows into a fresh Table with this schema."""
+        return cls._post_ref(str(URI(cls)), {"schema": schema._form(), "source": source})
 
     def __getitem__(self, key: object) -> Tuple:
-        return self._get(key=autobox(key), rtype=Tuple)
+        return self._get(key=_key(key), rtype=Tuple)
+
+    def __iter__(self):
+        return self.keys()
+
+    def keys(self):
+        """Stream primary-key tuples in the table's scan order."""
+        return (key for key, _ in self.items())
+
+    def items(self):
+        """Stream each primary key with its full row."""
+        rows = self._rows()
+        if isinstance(self._form, tuple):
+            (key, _), _ = self._form[0]
+            width = len(key)
+        else:
+            width = rows.key_width()
+
+        def item(row):
+            if len(row) < width:
+                raise ValueError("Table row is shorter than its primary key")
+            return tuple(row[:width]), row
+
+        return (item(row) for row in rows)
+
+    def values(self):
+        """Stream full rows in the table's scan order."""
+        return self._rows()
 
     def contains(self, key: object = None) -> Bool:
-        return self._get("contains", autobox(key), rtype=Bool)
+        return self._get("contains", key, rtype=Bool)
 
     def columns(self) -> Tuple:
         return self._get("columns", rtype=Tuple)
-
-    def count(self, key: object = None) -> Number:
-        return self._get("count", autobox(key), rtype=Number)
-
-    def is_empty(self, key: object = None) -> Bool:
-        return self._get("is_empty", autobox(key), rtype=Bool)
 
     def key_columns(self) -> Tuple:
         return self._get("key_columns", rtype=Tuple)
@@ -90,13 +114,13 @@ class Table(Collection):
         return self._get("key_names", rtype=Tuple)
 
     def limit(self, limit: object) -> "Table":
-        return self._get("limit", autobox(limit), rtype=Table)
+        return self._get("limit", limit)
 
     def order_by(self, columns: object, reverse: object = False) -> "Table":
-        return self._get("order", autobox((columns, reverse)), rtype=Table)
+        return self._get("order", (columns, reverse))
 
     def select(self, columns: object) -> "Table":
-        return self._get("select", autobox(columns), rtype=Table)
+        return self._get("select", columns)
 
     def where(self, **bounds: object) -> "Table":
         """Select rows; update/truncate address this Table with these bounds.
@@ -104,38 +128,37 @@ class Table(Collection):
         The returned native view is read-only. Further selections, ordering,
         and projection do not compose another writable selector.
         """
-        parent = self
-        bounds = {name: _bound(bound) for name, bound in bounds.items()}
-        selector = autobox(list(bounds.items()))
-
-        class Selection(Table):
-            def update(self, **values: object) -> Scalar:
-                return parent._put(autobox(values), key=selector, rtype=Scalar)
-
-            def truncate(self) -> Scalar:
-                return parent._delete(key=selector, rtype=Scalar)
-
-        return self._post(params=bounds, rtype=Selection)
+        selector = {name: _bound(bound) for name, bound in bounds.items()}
+        return self._select(autobox(selector or None))
 
     def insert(self, key: object, values: object = ()) -> Scalar:
-        return self._put(
-            autobox(values),
-            "insert",
-            key=autobox(key),
-            rtype=Scalar,
-        )
+        return self._put((_key(key), values), rtype=Scalar)
 
     def upsert(self, key: object, values: object) -> Scalar:
-        return self._put(autobox(values), key=autobox(key), rtype=Scalar)
+        return self._put(values, key=_key(key), rtype=Scalar)
 
     def update(self, **values: object) -> Scalar:
-        return self._put(autobox(values), key=autobox(None), rtype=Scalar)
+        table, key = getattr(self, "_selection", (self, None))
+        return table._put(values, key=key, rtype=Scalar)
 
     def delete(self, key: object) -> Scalar:
-        return self._delete(key=autobox(key), rtype=Scalar)
+        """Delete one row by its primary key. Use truncate() for the whole table."""
+        return self._delete(key=_key(key), rtype=Scalar)
 
     def truncate(self) -> Scalar:
-        return self._delete(key=autobox(None), rtype=Scalar)
+        table, key = getattr(self, "_selection", (self, None))
+        return table._delete(key=key, rtype=Scalar)
+
+
+def _key(key: object) -> Scalar:
+    key = autobox(key)
+    form = _scalar_form(key)
+    if isinstance(form, TCRef):
+        # A resolved null or map would otherwise select a whole table or a range.
+        return Tuple._get_ref(str(URI(Tuple[Value])), key)
+    if not isinstance(form, (list, tuple)) or not form:
+        raise ValueError("expected a nonempty Table primary key tuple")
+    return key
 
 
 def _columns(columns: Iterable[Column], label: str) -> list[Column]:
@@ -145,7 +168,7 @@ def _columns(columns: Iterable[Column], label: str) -> list[Column]:
     return result
 
 
-def _rows(rows: object) -> list[list[object]]:
+def _rows(rows: object) -> tuple[list[object], ...]:
     if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes, bytearray)):
         raise TypeError("Table rows must be a sequence")
     result: list[list[object]] = []
@@ -153,22 +176,22 @@ def _rows(rows: object) -> list[list[object]]:
         if not isinstance(row, Sequence) or isinstance(row, (str, bytes, bytearray)):
             raise TypeError("each Table row must be a sequence")
         result.append(list(row))
-    return result
-
-
-def _payload(payload: object) -> tuple[list[object], list[object]]:
-    if not isinstance(payload, list) or len(payload) != 2:
-        raise TypeError("Table payload must be [schema, rows]")
-    schema_payload, rows = payload
-    if not isinstance(schema_payload, list) or len(schema_payload) != 2:
-        raise TypeError("Table schema payload must be [columns, indices]")
-    columns, indices = schema_payload
-    if not isinstance(columns, list) or len(columns) != 2:
-        raise TypeError("Table schema columns must be [key, values]")
-    if not all(isinstance(group, list) for group in columns) or not isinstance(indices, list):
-        raise TypeError("Table schema indices must be a list")
-    return schema_payload, _rows(rows)
+    return tuple(result)
 
 
 def _bound(bound: object) -> object:
-    return autobox(Range.from_slice(bound).to_json() if isinstance(bound, slice) else bound)
+    if not isinstance(bound, slice):
+        value = autobox(bound)
+        form = _scalar_form(value)
+        if isinstance(form, Mapping):
+            raise TypeError("Table equality requires a Value")
+        if isinstance(form, TCRef):
+            return {"eq": value}
+        return value
+
+    if bound.step not in (None, 1):
+        raise ValueError("collection slice bounds require a unit step")
+
+    start = None if bound.start is None else ("in", bound.start)
+    stop = None if bound.stop is None else ("ex", bound.stop)
+    return {"start": start, "end": stop}

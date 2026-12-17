@@ -16,8 +16,10 @@ from tinychain.autodiff import (
     TensorNodeRecord,
     build_derivative_execution_library,
 )
-from tinychain.library import library_definition
-from tests.support import (
+from tinychain.library import compile_ir
+
+from .support import (
+    inspect_ir,
     install_token,
     require_local_tensor_backend,
     require_tinychain_local,
@@ -64,19 +66,14 @@ def test_derivative_execution_library_compiles_as_normal_library() -> None:
         artifact_resource_name="add_derivative_artifact",
     )
 
-    definition = library_definition(library_cls)
+    definition = compile_ir(library_cls)
 
     assert library_cls.class_id().path == "/lib/autodiff-devco/add_derivative_execution/0.1.0"
-    assert definition == {
-        "/lib/autodiff-devco/add_derivative_execution/0.1.0": {
-            "execute": {
-                "/state/scalar/op/post": [
-                    ["gradient", {"$seed/add": {"r": {"$other": []}}}],
-                    ["result", [{"$gradient": []}]],
-                ]
-            }
-        }
-    }
+    route = definition[library_cls.class_id().path]["execute"]
+    assert inspect_ir(route) == ("POST", (), [
+        ("gradient", ("POST", "$seed/add", {"r": ("ID", "other")})),
+        ("result", [("ID", "gradient")]),
+    ])
 
 
 def test_derivative_execution_library_rejects_artifact_identity_collision() -> None:
@@ -138,7 +135,7 @@ def test_real_dispatcher_missing_value_uses_autodiff_error() -> None:
 
 
 def test_real_dispatcher_executes_installed_route_against_local_backend(tmp_path: pathlib.Path) -> None:
-    require_tinychain_local(require_library_definition=True)
+    require_tinychain_local()
     _, dense_f64 = require_local_tensor_backend()
     program = _program()
     library_cls = build_derivative_execution_library(
@@ -153,7 +150,7 @@ def test_real_dispatcher_executes_installed_route_against_local_backend(tmp_path
     kernel = tc.kernel.with_library(library_cls(), data_dir=tmp_path, token=token)
     try:
         install_response = tc.install(library_cls, kernel=kernel, data_dir=tmp_path, token=token)
-        assert install_response.status == 204
+        assert install_response is None
         library = library_cls()
         route = getattr(library, getattr(library_cls, "__tc_derivative_route_name__"))
         route_calls = 0
@@ -180,7 +177,7 @@ def test_real_dispatcher_executes_installed_route_against_local_backend(tmp_path
         (gradient,) = result.gradients
         assert isinstance(gradient, tc.Tensor)
         assert gradient.shape == [2]
-        assert gradient.values == [11.0, 22.0]
+        assert list(gradient.iter_elements()) == [11.0, 22.0]
         assert route_calls == 1
         assert result.metadata == program.metadata
     finally:

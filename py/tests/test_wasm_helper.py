@@ -16,9 +16,8 @@ def test_wasm_install_accepts_single_token_object(tmp_path, monkeypatch):
         def shutdown(self):
             closed.append(True)
 
-        def dispatch(self, request):
-            installs.append(request)
-            return type("Resp", (), {"status": 204})()
+        def request(self, method, path, *, body=None, headers=None):
+            installs.append((method, path, body, headers))
 
     class _KernelHandle:
         @staticmethod
@@ -28,17 +27,6 @@ def test_wasm_install_accepts_single_token_object(tmp_path, monkeypatch):
 
     class _Local:
         KernelHandle = _KernelHandle
-
-        class KernelRequest:
-            def __init__(self, method, path, headers, body):
-                self.method = method
-                self.path = path
-                self.headers = headers
-                self.body = body
-
-        @staticmethod
-        def StateHandle(value):
-            return value
 
     import sys
 
@@ -62,13 +50,13 @@ def test_wasm_install_accepts_single_token_object(tmp_path, monkeypatch):
 
     response = tc.install(Example, wasm=wasm_path, data_dir=tmp_path, token=token)
 
-    assert response.status == 204
+    assert response is None
     assert len(calls) == 1
     assert calls[0][2] == str(tmp_path)
     assert len(installs) == 1
     assert closed == [True]
-    assert installs[0].body == b"\x00asm"
-    assert ("authorization", "Bearer token") in installs[0].headers
+    assert installs[0][2] == wasm_path
+    assert ("authorization", "Bearer token") in installs[0][3]
 
 
 def test_wasm_install_rejects_raw_schema_input(tmp_path):
@@ -92,9 +80,8 @@ def test_wasm_install_rejects_raw_schema_input(tmp_path):
         )
 
 
-def test_wasm_install_executes_through_native_adapter(tmp_path):
-    import json
-
+@pytest.mark.parametrize("source", ["file", "bytes", "bytearray"])
+def test_wasm_install_executes_through_native_adapter(tmp_path, source):
     from .support import install_token
 
     class Example(tc.Library):
@@ -114,13 +101,24 @@ def test_wasm_install_executes_through_native_adapter(tmp_path):
     with _local.kernel_handle().local(
         data_dir=str(tmp_path / "data"), workspace=str(tmp_path / "workspace"), token=token,
     ) as kernel:
-        assert tc.install(Example, wasm=path, kernel=kernel, token=token).status == 204
+        empty = tmp_path / "empty.wasm"
+        empty.touch()
+        with pytest.raises(RuntimeError) as error:
+            tc.install(Example, wasm=empty, kernel=kernel, token=token)
+        assert error.value.code == "bad_request"
+
+        body = path if source == "file" else path.read_bytes()
+        if source == "bytearray":
+            body = bytearray(body)
+
+        assert kernel.request("PUT", "/lib", body=body, headers=[
+            ("Authorization", f"Bearer {token.bearer_token}"),
+            ("Content-Type", "Application/Wasm; version=1"),
+        ]) is None
+        if isinstance(body, bytearray):
+            body.clear()
+
         with tc.backend(kernel, token=token):
             assert Example().answer() == 42
 
-        response = kernel.dispatch(_local.kernel_request("GET", identity, None, None))
-        native = response.body
-        clone = native.clone_handle()
-        projected = native.value()
-        assert clone.value() == projected
-        assert "/state/scalar/value/bytes" in json.loads(projected)
+        assert kernel.request("GET", identity).value() == path.read_bytes()
