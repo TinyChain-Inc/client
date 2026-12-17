@@ -59,13 +59,14 @@ Missing-inference failure example::
 """
 from __future__ import annotations
 
-import json
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Callable, Mapping, Sequence
+from types import MappingProxyType
+from typing import Callable, Sequence, cast
 
 
 class ReflectionError(Exception):
-    """Raised for invalid type spec or JSON-serialization failures.
+    """Raised for invalid reflection metadata.
 
     First positional argument is a machine-readable category string.
     """
@@ -86,31 +87,74 @@ class OperationContractError(Exception):
         self.category = category
 
 
-def _validate_json_serializable(params: dict, label: str) -> None:
+def _freeze_type_params(params: Mapping[str, object]) -> Mapping[str, object]:
+    active: set[int] = set()
+
+    def freeze(value: object) -> object:
+        if value is None or isinstance(value, (str, int, float)):
+            return value
+
+        identity = id(value)
+        if identity in active:
+            raise ReflectionError("invalid_type_spec", "cyclic TypeSpec parameters")
+
+        active.add(identity)
+        result: object
+        if isinstance(value, Mapping):
+            entries = {}
+            for key, child in value.items():
+                if not isinstance(key, str):
+                    raise ReflectionError("invalid_type_spec", "TypeSpec parameter keys must be strings")
+                entries[key] = freeze(child)
+            result = MappingProxyType(entries)
+        elif isinstance(value, (list, tuple)):
+            result = tuple(freeze(child) for child in value)
+        else:
+            raise ReflectionError("invalid_type_spec", "unsupported TypeSpec parameter value")
+        active.remove(identity)
+        return result
+
     try:
-        json.dumps(params)
-    except (TypeError, ValueError) as exc:
-        raise ReflectionError(
-            "invalid_type_spec",
-            f"{label}: params not JSON-serializable: {exc}",
-        ) from exc
+        return cast(Mapping[str, object], freeze(params))
+    except RecursionError as exc:
+        raise ReflectionError("invalid_type_spec", "TypeSpec parameters are too deeply nested") from exc
 
 
 @dataclass(frozen=True)
 class TypeSpec:
-    """Descriptor for a TinyChain value type with optional construction params."""
+    """A TinyChain value type with read-only construction parameters."""
 
     class_uri: str
-    params: dict[str, object]
+    params: Mapping[str, object]
 
     def __post_init__(self) -> None:
         if not self.class_uri:
             raise ReflectionError("invalid_type_spec", "class_uri must be non-empty")
-        object.__setattr__(self, "params", dict(self.params))
-        _validate_json_serializable(self.params, "TypeSpec")
+
+        params = self.params
+        if not isinstance(params, Mapping):
+            try:
+                params = dict(params)
+            except (TypeError, ValueError) as exc:
+                raise ReflectionError("invalid_type_spec", "expected TypeSpec parameter entries") from exc
+
+        object.__setattr__(self, "params", _freeze_type_params(params))
 
     def to_dict(self) -> dict:
-        return {"class_uri": self.class_uri, "params": dict(sorted(self.params.items()))}
+        def export(value: object) -> object:
+            if isinstance(value, Mapping):
+                entries = {}
+                for key, child in value.items():
+                    entries[key] = export(child)
+                return entries
+            if isinstance(value, tuple):
+                return [export(child) for child in value]
+            return value
+
+        return {
+            "class_uri": self.class_uri,
+            "params": {key: export(self.params[key]) for key in sorted(self.params)},
+        }
 
     @classmethod
     def from_dict(cls, data: dict) -> TypeSpec:

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import contextvars
+import hashlib
 import keyword
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, fields
 from typing import Optional
 
 from ..serialize import serialize
@@ -166,6 +167,58 @@ class TensorGraph:
         object.__setattr__(self, "inputs", list(self.inputs))
         object.__setattr__(self, "outputs", list(self.outputs))
 
+    def content_id(self) -> str:
+        """Identify the graph's ordered interfaces and the contents of its node table."""
+        digest = hashlib.sha256()
+
+        # Frame variable-length fields so that boundaries and scalar types affect identity.
+        def update(value: object) -> None:
+            if value is None:
+                digest.update(b"n")
+            elif isinstance(value, bool):
+                digest.update(b"t" if value else b"f")
+            elif isinstance(value, int):
+                digest.update(b"i")
+                digest.update(str(value).encode("ascii"))
+                digest.update(b";")
+            elif isinstance(value, float):
+                digest.update(b"r")
+                digest.update(value.hex().encode("ascii"))
+                digest.update(b";")
+            elif isinstance(value, str):
+                data = value.encode("utf-8", errors="surrogatepass")
+                digest.update(b"s")
+                digest.update(len(data).to_bytes(8, "big"))
+                digest.update(data)
+            elif isinstance(value, Mapping):
+                digest.update(b"m")
+                digest.update(len(value).to_bytes(8, "big"))
+                for key in sorted(value):
+                    update(key)
+                    update(value[key])
+            elif isinstance(value, (tuple, list)):
+                digest.update(b"l")
+                digest.update(len(value).to_bytes(8, "big"))
+                for item in value:
+                    update(item)
+            else:
+                raise TypeError(f"unsupported graph metadata type {type(value).__name__}")
+
+        update("TensorGraph")
+        update(self.inputs)
+        update(self.outputs)
+        update(len(self.nodes))
+        for node in sorted(self.nodes, key=lambda node: node.node_id):
+            operator = type(node.operator)
+            update((node.node_id, operator.__module__, operator.__qualname__))
+            update({attr.name: getattr(node.operator, attr.name) for attr in fields(node.operator)})
+            update(node.op_params)
+            update(node.input_value_ids)
+            update(node.output_value_id)
+            update(node.output_typespec)
+
+        return digest.hexdigest()[:16]
+
 
 class TensorGraphBuilder:
     """Context manager that records tensor operations as TensorNodeRecord entries.
@@ -216,9 +269,13 @@ class TensorGraphBuilder:
 
     def _describe_value_role(self, value: object) -> str:
         """Best-effort human-readable role for an untraced *value*, for error messages."""
-        subject_root = getattr(value, "_subject_root", None)
-        if isinstance(subject_root, str) and subject_root.startswith("$"):
-            return f" (named {subject_root[1:]!r})"
+        from ..state.scalar import IdRef, TCRef, form_of
+
+        form = form_of(value)
+        if isinstance(form, TCRef):
+            form = form_of(form)
+        if isinstance(form, IdRef):
+            return f" (named {form.key()[1:]!r})"
         return ""
 
     def value_id(self, value: object) -> str:
@@ -243,6 +300,10 @@ class TensorGraphBuilder:
         if metadata is None:
             return None
         return {"dtype": metadata["dtype"], "shape": tuple(metadata["shape"])}
+
+    def _metadata_for(self, value: object) -> Optional[dict[str, object]]:
+        value_id = self._value_map.get(id(value))
+        return None if value_id is None else self._get_value_metadata(value_id)
 
     def _value_metadata_to_boundary_dict(self, value_id: str) -> Optional[dict[str, object]]:
         """Convert normalized metadata to the `{"dtype", "shape": list(...)}` graph-boundary form."""
@@ -299,6 +360,7 @@ class TensorGraphBuilder:
             raise ValueError(f"TensorGraphBuilder.input(...) duplicate input name {name!r}")
         check_differentiable_dtype(dtype)
         normalized_shape = self._normalize_input_shape(shape)
+        self._lexical_context._reserve([name])
 
         # Importing state/tensor at module scope would initialize Tensor, whose
         # recorder imports this module for concrete operator identities.
@@ -504,6 +566,10 @@ class TensorGraphBuilder:
             raise RuntimeError("TensorGraphBuilder instances are single-trace; this builder already completed a trace")
         if _active_builder.get() is not None:
             raise RuntimeError("Nested TensorGraphBuilder contexts are not supported")
+        from ..context import _scoped_context
+
+        self._lexical_scope = _scoped_context()
+        self._lexical_context = self._lexical_scope.__enter__()
         self._token = _active_builder.set(self)
         return self
 
@@ -511,6 +577,7 @@ class TensorGraphBuilder:
         if self._token is not None:
             _active_builder.reset(self._token)
             self._token = None
+            self._lexical_scope.__exit__(*args)
         # Retention and metadata persist after exit; only discarding the builder
         # instance releases them.
         self._completed = True

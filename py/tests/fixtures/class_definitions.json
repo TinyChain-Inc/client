@@ -1,7 +1,7 @@
 [
   {
     "/class/example-devco/point/1.0.0": {
-    "parent": "/state/scalar/value/map",
+    "parent": "/state/scalar/map",
     "prototype": {
       "dimensions": 2,
       "label": {

@@ -1,6 +1,6 @@
-import tinychain as tc
 import pytest
 
+import tinychain as tc
 from tinychain.autodiff.vjp import (
     VjpRegistry,
     AddOperator,
@@ -20,11 +20,13 @@ from tinychain.autodiff.vjp import (
     VjpResult,
 )
 
+from .support import inspect_ir
+
 
 def test_autodiff_grad_raises_not_implemented():
     autodiff = tc.std.Autodiff()
     target = tc.state.id("target")
-    wrt = tc.state.tuple_of([tc.state.id("x")])
+    wrt = tc.Tuple([tc.state.id("x")])
     with pytest.raises(NotImplementedError, match="autodiff_not_implemented"):
         autodiff.grad(target=target, wrt=wrt)
 
@@ -32,7 +34,7 @@ def test_autodiff_grad_raises_not_implemented():
 def test_autodiff_vjp_raises_not_implemented():
     autodiff = tc.std.Autodiff()
     target = tc.state.id("target")
-    wrt = tc.state.tuple_of([tc.state.id("x")])
+    wrt = tc.Tuple([tc.state.id("x")])
     cotangent = tc.state.id("cotangent")
     with pytest.raises(NotImplementedError, match="autodiff_not_implemented"):
         autodiff.vjp(target=target, wrt=wrt, cotangent=cotangent)
@@ -48,7 +50,7 @@ def test_autodiff_trace_raises_not_implemented():
 def test_autodiff_grad_does_not_return_identity():
     autodiff = tc.std.Autodiff()
     target = tc.state.id("target")
-    wrt = tc.state.tuple_of([tc.state.id("x")])
+    wrt = tc.Tuple([tc.state.id("x")])
     raised = False
     try:
         result = autodiff.grad(target=target, wrt=wrt)
@@ -60,7 +62,7 @@ def test_autodiff_grad_does_not_return_identity():
 def test_autodiff_vjp_does_not_return_cotangent():
     autodiff = tc.std.Autodiff()
     target = tc.state.id("target")
-    wrt = tc.state.tuple_of([tc.state.id("x")])
+    wrt = tc.Tuple([tc.state.id("x")])
     cotangent = tc.state.id("cotangent")
     raised = False
     try:
@@ -89,8 +91,8 @@ def test_autodiff_operator_is_abstract_and_dualoperator_has_typed_fields():
     right = tc.state.id("r")
     op = tc.std.DualOperator(left=left, right=right)
 
-    assert op.left.to_json() == left.to_json()
-    assert op.right.to_json() == right.to_json()
+    assert inspect_ir(op.left) == inspect_ir(left)
+    assert inspect_ir(op.right) == inspect_ir(right)
 
 
 def test_dualoperator_accepts_tensor_operands():
@@ -98,14 +100,8 @@ def test_dualoperator_accepts_tensor_operands():
     right = tc.Tensor(tc.state.id("t2"))
 
     op = tc.std.DualOperator(left=left, right=right)
-    assert op.left.to_json() == left.to_json()
-    assert op.right.to_json() == right.to_json()
-
-
-def test_autodiff_operator_docstring_covers_typed_subclass_usage():
-    doc = tc.std.Operator.__doc__
-    assert doc is not None
-    assert "typed fields" in doc
+    assert inspect_ir(op.left) == inspect_ir(left)
+    assert inspect_ir(op.right) == inspect_ir(right)
 
 
 def test_vjp_registry_decorator_registration():

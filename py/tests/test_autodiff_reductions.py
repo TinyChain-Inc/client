@@ -22,7 +22,9 @@ from tinychain.autodiff import (
     generate,
 )
 from tinychain.autodiff.vjp import default_vjp_registry
+
 from tests.autodiff_execution import NumpyAutodiffDispatcher
+from .support import inspect_ir
 
 
 def _typespec(shape, dtype="f32"):
@@ -160,14 +162,16 @@ def test_compile_derivative_program_maps_reduction_and_broadcast_routes():
 
     compiled = compile_derivative_program(_program(nodes, ["averaged"]))
 
-    assert compiled.opdef.to_json() == {
-        "/state/scalar/op/post": [
-            ["summed", {"$v0/sum": {"axes": [1], "keepdims": False}}],
-            ["expanded", {"$summed/broadcast": {"shape": [2, 3, 4]}}],
-            ["averaged", {"$expanded/mean": {"axes": [0], "keepdims": True}}],
-            ["result", [{"$averaged": []}]],
-        ]
-    }
+    assert inspect_ir(compiled.opdef) == (
+        'POST',
+        (),
+        [
+            ("summed", ("POST", "$v0/sum", {"axes": [1], "keepdims": False})),
+            ("expanded", ("POST", "$summed/broadcast", {"shape": [2, 3, 4]})),
+            ("averaged", ("POST", "$expanded/mean", {"axes": [0], "keepdims": True})),
+            ("result", [("ID", "averaged")]),
+        ],
+    )
 
 
 @pytest.mark.parametrize(

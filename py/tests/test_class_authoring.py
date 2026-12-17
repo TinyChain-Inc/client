@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import json
-from pathlib import Path
-
 import pytest
+
 import tinychain as tc
+
+from .support import inspect_ir
 
 
 class Point(tc.Class, tc.Map):
@@ -28,42 +28,47 @@ class NamedPoint(Point):
     version = "1.0.0"
     name = "origin"
 
+    @property
+    def local_label(self):
+        return "Python property"
+
     @tc.get
     def label(self) -> tc.String:
         return "named point"
 
 
 def test_class_definition_encodes_native_and_user_parents_canonically():
-    base = tc.class_definition(Point)
-    derived = tc.class_definition(NamedPoint)
+    base = Point.definition()
+    derived = NamedPoint.definition()
     base_id, base_body = next(iter(base.items()))
     _, derived_body = next(iter(derived.items()))
     assert base_id == "/class/example-devco/point/1.0.0"
-    assert base_body["parent"] == str(tc.Map.__uri__)
+    assert tc.state.form_of(base_body["parent"]) == str(tc.Map.__uri__)
     assert "extends" not in Point.__dict__
     assert set(base_body["prototype"]) == {"dimensions", "label", "translate"}
-    assert derived_body["parent"] == base_id
+    assert tc.state.form_of(derived_body["parent"]) == base_id
     assert set(derived_body["prototype"]) == {"name", "label"}
-    assert tc.validate_class_definition(derived) == derived
 
 
 def test_class_construction_and_bound_methods_are_one_deferred_plan():
     point = NamedPoint(name="home")
-    assert point.to_json() == {NamedPoint.class_id().path: {"name": "home"}}
+    assert inspect_ir(point) == ('POST', NamedPoint.class_id().path, {'name': 'home'})
     with tc.backend(mode="deferred"):
         with tc.scoped_context():
             translated = point.translate(dx=1, dy=2)
     assert isinstance(translated, tc.Map)
-    assert translated.op.to_json() == {"$_tmp0/translate": {"dx": 1, "dy": 2}}
-    with tc.backend(mode="deferred"):
+    assert inspect_ir(translated.op) == ('POST', '$_tmp0/translate', {'dx': 1, 'dy': 2})
+    with tc.backend(mode="deferred"), tc.scoped_context():
         assert isinstance(point.label(), tc.String)
 
 
 def test_class_inherited_data_and_missing_member_are_typed():
     point = NamedPoint()
-    assert point.dimensions.to_json() == {
-        f"{NamedPoint.class_id().path}/dimensions": [None]
-    }
+    assert point.local_label == "Python property"
+    with tc.scoped_context() as context:
+        dimensions = point.dimensions
+    assert inspect_ir(dimensions) == ('GET', '$_tmp0/dimensions', None)
+    assert inspect_ir(context.value("_tmp0")) == inspect_ir(point)
     with pytest.raises(tc.MissingClassMember, match="unknown"):
         point.unknown
 
@@ -95,8 +100,8 @@ def test_library_manifest_links_separately_installed_classes():
     manifest = compile_ir(Geometry)
     members = manifest[Geometry.class_id().path]
     assert set(members) == {"point", "named-point"}
-    assert next(iter(members["point"])) == Point.class_id().path
-    assert next(iter(members["named-point"])) == NamedPoint.class_id().path
+    assert inspect_ir(members["point"]) == Point.class_id().path
+    assert inspect_ir(members["named-point"]) == NamedPoint.class_id().path
 
     class Collision(Geometry):
         @tc.get
@@ -111,10 +116,3 @@ def test_library_manifest_links_separately_installed_classes():
 
     with pytest.raises(ValueError, match="duplicate Library member"):
         compile_ir(Duplicate)
-
-
-def test_class_definitions_match_language_neutral_golden_fixture():
-    fixture = Path(__file__).with_name("fixtures") / "class_definitions.json"
-    definitions = json.loads(fixture.read_text())
-    assert definitions == [tc.class_definition(Point), tc.class_definition(NamedPoint)]
-    assert [tc.validate_class_definition(item) for item in definitions] == definitions

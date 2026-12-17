@@ -1,103 +1,91 @@
 from __future__ import annotations
 
 import inspect
-import json
 import pathlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, get_args, get_origin, get_type_hints
 
+from . import _autograph, _lexical
 from .auth import bearer_token as _bearer_token
-from . import opref as runtime_opref
+from .context import ContextResult, _active_context, _scoped_context
 from .opref import OpRef
 from .ref import Ref
-from . import _autograph
-from .context import ContextResult, _scoped_context
 from .state import (
     Collection,
     DeleteOpDef,
     DeleteOpRef,
     GetOpDef,
     GetOpRef,
-    IdRef,
+    Map,
     OpDef,
-    OpRef as StateOpRef,
     PostOpDef,
     PostOpRef,
     PutOpDef,
     PutOpRef,
     Scalar,
-    TCRef,
+    State,
+    Tuple,
     autobox,
-    form_of,
-    map_of as scalar_map_of,
     scalar_for_hint,
-    tuple_of as scalar_tuple_of,
 )
-from .state.value import Bool, Link as ValueLink, Map, Number, String, Tuple, Value
-from .uri import URI, _segment, validate_publisher, validate_resource_path, validate_version
+from .state.base import _common_type, _from_hint
+from .state.value import Bool, Number, String, Value
+from .uri import (
+    URI,
+    _segment,
+    validate_publisher,
+    validate_resource_path,
+    validate_version,
+)
 
 
 _INJECTED_ROUTE_PARAM_NAMES = {"cxt", "ctx", "txn"}
 _LIB_ROOT_URI = URI("lib")
+
 
 def _is_method(form: Callable[..., Any]) -> bool:
     names = list(getattr(form, "__code__", None).co_varnames or ())
     return bool(names and names[0] == "self")
 
 
-def _greatest_common_superclass(*types: type) -> type:
-    classes = [t for t in types if isinstance(t, type)]
-    if not classes:
-        return Value
-    for candidate in classes[0].mro():
-        if candidate is object:
-            return Value
-        if all(candidate in cls.mro() for cls in classes):
-            return candidate
+def _runtime_type_hint(hint: object) -> type:
+    if hint is str:
+        return String
+    if hint is bool:
+        return Bool
+    if hint in (int, float):
+        return Number
+
+    origin = get_origin(hint)
+    if origin in (Map, Tuple):
+        return hint
+    if hint is dict or origin is dict:
+        return Map
+    if hint in (list, tuple) or origin in (list, tuple):
+        return Tuple
+    if origin is not None:
+        args = [_runtime_type_hint(arg) for arg in get_args(hint) if arg is not type(None)]
+        return _common_type(*args, default=Value)
+    if isinstance(hint, type) and issubclass(hint, (Collection, Ref, Scalar)):
+        return hint
     return Value
 
 
-def _runtime_type_hint(type_hint: object, default: type = Value) -> type:
-    if type_hint in (inspect.Parameter.empty, None):
-        return default
-    if type_hint is Any:
-        return Value
-    if type_hint is str:
-        return String
-    if type_hint is bool:
-        return Bool
-    if type_hint in (int, float):
-        return Number
-    if type_hint is dict:
-        return Map
-    if type_hint in (list, tuple):
-        return Tuple
+def _signature(form: Callable[..., Any]) -> inspect.Signature:
+    sig = inspect.signature(form)
+    try:
+        hints = get_type_hints(form, globalns=form.__globals__)
+    except (NameError, TypeError):
+        hints = {}
 
-    origin = get_origin(type_hint)
-    if origin is not None:
-        if origin is dict:
-            return Map
-        if origin in (list, tuple):
-            return Tuple
-        if origin is Optional:
-            args = [arg for arg in get_args(type_hint) if arg is not type(None)]
-        else:
-            args = [arg for arg in get_args(type_hint) if arg is not type(None)]
-        resolved = [_runtime_type_hint(arg, default) for arg in args]
-        return _greatest_common_superclass(*resolved)
-
-    if isinstance(type_hint, type):
-        if issubclass(type_hint, Collection):
-            return type_hint
-        if issubclass(type_hint, Ref):
-            return type_hint
-        if issubclass(type_hint, Value):
-            return type_hint
-        if issubclass(type_hint, Scalar):
-            return type_hint
-
-    return default
+    params = [
+        param.replace(annotation=_runtime_type_hint(hints.get(param.name, param.annotation)))
+        for param in sig.parameters.values()
+    ]
+    result = _runtime_type_hint(hints["return"]) if "return" in hints else inspect.Signature.empty
+    return sig.replace(parameters=params, return_annotation=result)
 
 
 def self_subject(*path: str) -> str:
@@ -106,30 +94,7 @@ def self_subject(*path: str) -> str:
     return "$self/" + "/".join(path)
 
 
-def _contains_symbolic(value: object) -> bool:
-    if isinstance(value, (Scalar, Collection)):
-        return isinstance(form_of(value), TCRef)
-
-    if isinstance(value, dict):
-        return any(_contains_symbolic(v) for v in value.values())
-
-    if isinstance(value, (list, tuple)):
-        return any(_contains_symbolic(v) for v in value)
-
-    return False
-
-
-def _route_arg_param_names(params: list[inspect.Parameter], *, skip_first_self: bool) -> list[str]:
-    iterable = params[1:] if skip_first_self else params
-    return [
-        param.name
-        for param in iterable
-        if param.kind in (param.POSITIONAL_ONLY, param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)
-        and param.name not in _INJECTED_ROUTE_PARAM_NAMES
-    ]
-
-
-def _route_body_from_call(route: "Route", args: tuple[object, ...], kwargs: dict[str, object]) -> object:
+def _route_body_from_call(method: str, signature: inspect.Signature, args, kwargs) -> object:
     body = None
     if args:
         raise TypeError("TinyChain route stubs require keyword arguments or one explicit body=")
@@ -137,17 +102,16 @@ def _route_body_from_call(route: "Route", args: tuple[object, ...], kwargs: dict
     if kwargs:
         if len(kwargs) == 1 and "body" in kwargs:
             body = kwargs["body"]
-        elif route.method == "POST":
+        elif method == "POST":
             body = kwargs
         else:
-            params = list(inspect.signature(route.form).parameters.values())
-            param_names = _route_arg_param_names(params, skip_first_self=True)
+            param_names = [name for name in signature.parameters if name not in _INJECTED_ROUTE_PARAM_NAMES]
             if len(param_names) != 1 or set(kwargs) != set(param_names):
                 raise TypeError(
-                    f"TinyChain {route.method} stubs require the keyword argument "
+                    f"TinyChain {method} stubs require the keyword argument "
                     f"`{param_names[0]}` or `body`"
                     if len(param_names) == 1
-                    else f"TinyChain {route.method} stubs require one explicit `body`"
+                    else f"TinyChain {method} stubs require one explicit `body`"
                 )
             body = kwargs[param_names[0]]
 
@@ -155,16 +119,13 @@ def _route_body_from_call(route: "Route", args: tuple[object, ...], kwargs: dict
 
 
 def _execute_route_result_if_needed(result: object, body: object) -> object:
-    if _contains_symbolic(result):
-        return result
-
-    if _contains_symbolic(body):
-        return result
-
     from .executor import try_current
 
     exec_ctx = try_current()
     if exec_ctx is not None and not exec_ctx.is_eager():
+        return result
+
+    if _lexical.is_symbolic(result) or _lexical.is_symbolic(body):
         return result
 
     import tinychain as tc
@@ -178,13 +139,11 @@ def _append_provider(
     value: object,
     reserved: set[str],
 ) -> None:
-    from ._lexical import bindings
-
-    boxed = autobox(_lower_route_value(value))
+    boxed = autobox(value)
     used = reserved | {name for name, _ in form}
     for _, existing in form:
-        bindings(existing, used)
-    bindings(boxed, used)
+        _lexical.bindings(existing, used)
+    _lexical.bindings(boxed, used)
     name = preferred
     index = 0
     while name in used:
@@ -193,53 +152,26 @@ def _append_provider(
     form.append((name, boxed))
 
 
-def _lower_route_value(value: object) -> object:
-    """Lower runtime requests at the Library authoring boundary."""
-    if isinstance(value, Ref):
-        value = value.op
+def _operation(method: str, subject: str, body: object):
+    if method == "GET":
+        return GetOpRef(subject, body)
+    if method == "PUT":
+        if not isinstance(body, (list, tuple)) or len(body) != 2:
+            raise TypeError("TinyChain PUT requires [key, value]")
+        return PutOpRef(subject, *body)
+    if method == "POST":
+        if body is not None and not isinstance(body, Mapping):
+            raise TypeError("TinyChain POST requires a mapping")
+        return PostOpRef(subject, {} if body is None else body)
+    if method == "DELETE":
+        return DeleteOpRef(subject, body)
+    raise ValueError(f"unsupported route method {method}")
 
-    if isinstance(value, OpRef):
-        if value.headers:
-            raise TypeError("runtime request headers cannot be encoded in TinyChain IR")
-        if isinstance(value, runtime_opref.GetOpRef):
-            return GetOpRef(value.path, _lower_route_value(value.body))
-        if isinstance(value, runtime_opref.PutOpRef):
-            body = value.body
-            if not isinstance(body, (list, tuple)) or len(body) != 2:
-                raise TypeError("runtime PUT op requires [key, value] body for IR conversion")
-            return PutOpRef(
-                value.path,
-                _lower_route_value(body[0]),
-                _lower_route_value(body[1]),
-            )
-        if isinstance(value, runtime_opref.PostOpRef):
-            body = {} if value.body is None else value.body
-            if not isinstance(body, Mapping):
-                raise TypeError("runtime POST op requires object body for IR conversion")
-            return PostOpRef(
-                value.path,
-                {name: _lower_route_value(item) for name, item in body.items()},
-            )
-        if isinstance(value, runtime_opref.DeleteOpRef):
-            return DeleteOpRef(value.path, _lower_route_value(value.body))
-        raise TypeError(f"unsupported runtime OpRef type {type(value).__name__}")
 
-    runtime_value = getattr(value, "op", None)
-    if isinstance(runtime_value, OpRef):
-        return type(value)(_lower_route_value(runtime_value))
-
-    from .state.base import State
-
-    if isinstance(value, State):
-        state_form = form_of(value)
-        if isinstance(state_form, OpRef):
-            return type(value)(_lower_route_value(state_form))
-
-    if isinstance(value, Mapping):
-        return {name: _lower_route_value(item) for name, item in value.items()}
-    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
-        return type(value)(_lower_route_value(item) for item in value)
-    return value
+def _lower_request(request: OpRef):
+    if request.headers:
+        raise TypeError("runtime request headers cannot be encoded in TinyChain IR")
+    return _operation(request.method, request.path, request.body)
 
 
 def _library_class(library: "Library | type[Library]") -> type["Library"]:
@@ -311,114 +243,62 @@ class Route:
         if self.name is None:
             object.__setattr__(self, "name", attr_name)
 
-    def _return_type(self) -> Optional[type]:
-        try:
-            rtype = get_type_hints(self.form, globalns=self.form.__globals__).get("return")
-        except (NameError, TypeError):
-            return None
-        if rtype is None:
-            sig_rtype = inspect.signature(self.form).return_annotation
-            if sig_rtype is inspect.Signature.empty:
-                return None
-            rtype = sig_rtype
-
-        if isinstance(rtype, type) and issubclass(rtype, Ref):
-            return rtype
-        resolved = _runtime_type_hint(rtype, default=Value)
-
-        if (
-            isinstance(resolved, type)
-            and issubclass(resolved, Collection)
-            and resolved is not Collection
-        ):
-            return resolved
-        if isinstance(resolved, type) and issubclass(resolved, Scalar) and resolved is not Scalar:
-            return resolved
-        if isinstance(resolved, type) and issubclass(resolved, Value) and resolved is not Value:
-            return resolved
-
-        return None
-
     def _bound_signature(self) -> inspect.Signature:
-        sig = inspect.signature(self.form)
-        try:
-            hints = get_type_hints(self.form, globalns=self.form.__globals__)
-        except (NameError, TypeError):
-            hints = {}
-
-        params: list[inspect.Parameter] = []
-        for index, param in enumerate(sig.parameters.values()):
-            if index == 0 and param.name == "self":
-                continue
-            annotation = hints.get(param.name, param.annotation)
-            params.append(
-                param.replace(annotation=_runtime_type_hint(annotation, default=Value))
-            )
-
-        return sig.replace(
-            parameters=params,
-            return_annotation=_runtime_type_hint(hints.get("return", sig.return_annotation), default=Value),
-        )
-
-    def _opref(self, instance: object) -> OpRef[Any]:
-        route_name = self.name or self.form.__name__
-        path = instance._route_subject(route_name)
-        method = self.method.upper()
-        if method == "GET":
-            return runtime_opref.get(path)
-        if method == "PUT":
-            return runtime_opref.put(path)
-        if method == "POST":
-            return runtime_opref.post(path)
-        if method == "DELETE":
-            return runtime_opref.delete(path)
-        raise ValueError(f"unsupported route method {self.method}")
-
-    def opdef(self, instance: object) -> OpDef:
-        sig = inspect.signature(self.form)
+        sig = _signature(self.form)
         params = list(sig.parameters.values())
         if not params or params[0].name != "self":
             raise TypeError("route form must begin with a `self` parameter")
-        if getattr(instance, "_bind_class_route", None) is not None:
-            return _compile_opdef_route(self, instance, params)
+        return sig.replace(parameters=params[1:])
+
+    def opdef(self, instance: object) -> OpDef:
+        from .classdef import Class
+
+        if isinstance(instance, Class):
+            return _compile_opdef_route(self, instance)
         library_cls = _library_class(instance)
         _validate_library_class(library_cls)
         # Identity is class-authoritative: route compilation always uses a fresh
         # class-derived instance, so instance-level mutation cannot affect it.
         subject = library_cls._compile_subject(None)
-        return _compile_opdef_route(self, subject, params)
+        return _compile_opdef_route(self, subject)
 
     def __get__(self, instance: object, owner: type | None = None):
         if instance is None:
             return self
 
-        # Class instances use state-subject refs so construction and bound
-        # method invocation remain one canonical deferred graph.
-        bind_class_route = getattr(instance, "_bind_class_route", None)
-        if bind_class_route is not None:
-            return bind_class_route(self)
+        name = self.name or self.form.__name__
+        signature = self._bound_signature()
+        rtype = signature.return_annotation
+        if rtype in (inspect.Signature.empty, State, Collection, Scalar):
+            rtype = None
 
         def bound(*args, **kwargs):
-            body = _route_body_from_call(self, args, kwargs)
-
-            opref = self._opref(instance)
-            if body is not None:
-                opref = opref.with_body(body)
-            rtype = self._return_type()
-            result = rtype(opref) if rtype is not None else opref
-
+            body = _route_body_from_call(self.method, signature, args, kwargs)
+            subject = instance._route_subject(name)
+            context = _active_context()
+            compiling = context is not None and context._lower_request is not None
+            if compiling or isinstance(instance, State):
+                ref = _operation(self.method, subject, body)
+                result = _from_hint(Scalar if rtype in (None, Ref) else rtype, ref)
+                if compiling:
+                    return result
+            else:
+                request = OpRef(self.method, subject, body=body)
+                if rtype is None:
+                    result = request
+                elif rtype is Ref:
+                    result = Ref(request)
+                else:
+                    result = _from_hint(rtype, request)
             return _execute_route_result_if_needed(result, body)
 
-        bound.__name__ = self.name or self.form.__name__
+        bound.__name__ = name
         bound.__doc__ = self.form.__doc__
-        bound.__signature__ = self._bound_signature()
-        bound.__annotations__ = {
-            name: param.annotation
-            for name, param in bound.__signature__.parameters.items()
-            if param.annotation is not inspect.Parameter.empty
-        }
-        if bound.__signature__.return_annotation is not inspect.Signature.empty:
-            bound.__annotations__["return"] = bound.__signature__.return_annotation
+        if signature.return_annotation is inspect.Signature.empty:
+            signature = signature.replace(return_annotation=Value)
+        bound.__signature__ = signature
+        bound.__annotations__ = {key: param.annotation for key, param in signature.parameters.items()}
+        bound.__annotations__["return"] = signature.return_annotation
         bound.__tc_route__ = self
         bound.__tc_instance__ = instance
         return bound
@@ -475,39 +355,50 @@ def _capture_source(form: Callable[..., Any]) -> str | None:
 
 
 def _compile_opdef_callable(form: Callable[..., Any], *, method: str) -> OpDef:
-    sig = inspect.signature(form)
-    try:
-        hints = get_type_hints(form, globalns=form.__globals__)
-    except (NameError, TypeError):
-        hints = {}
-    params = list(sig.parameters.values())
+    params = list(_signature(form).parameters.values())
     if params and params[0].name == "self":
         raise TypeError("expected a standalone callable, not a method")
 
-    injected_names = _INJECTED_ROUTE_PARAM_NAMES
-    arg_names = []
-    with _scoped_context(_lower_route_value) as cxt:
-        args: list[Scalar] = []
-        kwargs: dict[str, Scalar] = {}
-        for param in params:
-            if param.kind == param.VAR_POSITIONAL or param.kind == param.VAR_KEYWORD:
-                raise TypeError("variadic opdef callables are not supported")
-            if param.name in injected_names:
-                raise TypeError(f"reserved parameter '{param.name}' is not supported in opdef callables")
-            annotation = hints.get(param.name, param.annotation)
-            placeholder = scalar_for_hint(param.name, _runtime_type_hint(annotation, default=Value))
-            arg_names.append(param.name)
-            if param.kind == param.KEYWORD_ONLY:
-                kwargs[param.name] = placeholder
+    names, result = _invoke_opdef(form, params)
+    return _finish_opdef(method, names, result, set(names))
+
+
+def _invoke_opdef(form: Callable[..., Any], params: list[inspect.Parameter], subject=None):
+    names = []
+    args = [] if subject is None else [subject]
+    kwargs = {}
+    with _scoped_context(_lower_request) as cxt:
+        for index, param in enumerate(params):
+            if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+                raise TypeError("variadic parameters are not supported in TinyChain operations")
+            if param.name in _INJECTED_ROUTE_PARAM_NAMES:
+                if subject is None:
+                    raise TypeError(f"reserved parameter '{param.name}' is not supported in opdef callables")
+                if index:
+                    raise TypeError(f"reserved parameter '{param.name}' must be the first argument after self")
+                value = cxt
             else:
-                args.append(placeholder)
+                names.append(param.name)
+                value = scalar_for_hint(param.name, param.annotation)
 
-        cxt._reserve(arg_names)
+            if param.kind == param.KEYWORD_ONLY:
+                kwargs[param.name] = value
+            else:
+                args.append(value)
+
+        cxt._reserve(names)
         result = form(*args, **kwargs)
-        if cxt.form() and not isinstance(result, ContextResult):
-            result = cxt.result(result)
+        if not isinstance(result, ContextResult):
+            if cxt.form():
+                result = cxt.result(result)
+            elif isinstance(result, (Ref, OpRef, State)) or (params and not isinstance(result, OpDef)):
+                result = autobox(result)
+            elif isinstance(result, (dict, tuple, list)):
+                boxed = autobox(result)
+                if _lexical.is_symbolic(boxed):
+                    result = boxed
 
-    return _finish_opdef(method, arg_names, result, set(arg_names), inline=False)
+    return names, result
 
 
 def _opdef_from_method(method: str, arg_names: list[str], form: list[tuple[str, Scalar]]) -> OpDef:
@@ -531,19 +422,15 @@ def _finish_opdef(
     arg_names: list[str],
     result: object,
     allowed_inputs: set[str],
-    *,
-    inline: bool,
 ) -> OpDef:
     if isinstance(result, OpDef):
         _validate_opdef_method(method, result)
-        opdef = _inline_opref_refs(result) if inline else result
+        opdef = result
     else:
         form = list(result.form) if isinstance(result, ContextResult) else []
         value = result.result if isinstance(result, ContextResult) else result
         _append_provider(form, "result", value, set(arg_names))
         opdef = _opdef_from_method(method, arg_names, form)
-        if inline:
-            opdef = _inline_opref_refs(opdef)
 
     _validate_opdef(opdef, allowed_inputs)
     return opdef
@@ -597,7 +484,7 @@ class Library:
         resource_name: str | None = None,
         name: str | None = None,
         version: str | None = None,
-        authority: URI | None = None,
+        authority: URI | str | None = None,
     ) -> None:
         cls = type(self)
         if cls is Library:
@@ -631,21 +518,28 @@ class Library:
 
     @classmethod
     def _compile_subject(cls, original, members=None):
-        return cls() if original is None else original
+        return original if isinstance(original, cls) else cls()
 
     def _route_subject(self, name):
-        route = type(self).class_id().child(_segment("path", name))
-        authority = self.authority
-        if isinstance(authority, str):
-            authority = URI.parse(authority)
-        if isinstance(authority, URI) and authority.host is not None:
-            route = URI(path=route.path, scheme=authority.scheme,
-                        host=authority.host, port=authority.port)
-        return route.absolute()
+        # A Library may itself declare a route named "link".
+        return Library.link(self).child(_segment("path", name)).absolute()
 
     @staticmethod
     def _encode_member(value):
-        return value.to_json() if isinstance(value, OpDef) else value
+        return value
+
+    @classmethod
+    def _declarations(cls, root):
+        # Resolve shadowing before filtering for routes or persistent members.
+        # Reading class dictionaries avoids invoking descriptors during compilation.
+        declarations = {}
+        for base in reversed(cls.__mro__):
+            if base in (object, Library, root):
+                continue
+            if "__init__" in vars(base):
+                raise TypeError(f"{root.__name__} subclasses must not define __init__")
+            declarations.update(vars(base))
+        return declarations
 
     @classmethod
     def _members(cls):
@@ -658,8 +552,9 @@ class Library:
             name = declared.class_id().path.strip("/").split("/")[-2]
             if name in members:
                 raise ValueError(f"duplicate Library member {name!r}")
-            members[name] = {str(declared.class_id()): []}
-        for name, attr in vars(cls).items():
+            from .state.value import Link
+            members[name] = Link(declared.class_id())
+        for name, attr in cls._declarations(Library).items():
             if isinstance(attr, Route):
                 if name in members:
                     raise ValueError(f"Library route {name!r} conflicts with a Class member")
@@ -670,31 +565,17 @@ class Library:
         return type(self).class_id()
 
     def link(self) -> URI:
-        base = self.id()
-        if self.authority is None:
-            return base
-        return URI(
-            path=base.path,
-            scheme=self.authority.scheme,
-            host=self.authority.host,
-            port=self.authority.port,
-        )
+        base = type(self).class_id()
+        return base if self.authority is None else base.with_authority(self.authority)
 
     @classmethod
     def class_id(cls) -> URI:
         publisher, resource_name, version = _class_identity(cls)
         return cls._root.child(publisher, *resource_name.split("/"), version)
 
-def _to_opref(value: object) -> Optional[OpRef[Any]]:
-    if hasattr(value, "op"):
-        return value.op  # type: ignore[return-value]
-    if isinstance(value, OpRef):
-        return value
-    return None
-
 
 def compile_ir(library: Library | type[Library]) -> dict:
-    """Compile a Library directly into its canonical one-entry literal."""
+    """Compile a Library into a one-entry definition of typed authoring values."""
 
     library_cls = _library_class(library)
     _validate_library_class(library_cls)
@@ -702,83 +583,28 @@ def compile_ir(library: Library | type[Library]) -> dict:
     subject = library_cls._compile_subject(library, declarations)
     members: dict[str, object] = {}
     for name, attr in declarations.items():
-        result = _compile_route(attr, subject) if isinstance(attr, Route) else attr
+        result = _compile_opdef_route(attr, subject, allow_literal=True) if isinstance(attr, Route) else attr
         members[name] = library_cls._encode_member(result)
 
     return {str(library_cls.class_id()): members}
 
 
-def _compile_route(route: Route, library: Library | type[Library]) -> object:
-    compile_subject = library if isinstance(library, Library) else library._compile_subject(None)
-    sig = inspect.signature(route.form)
-    params = list(sig.parameters.values())
-    if not params or params[0].name != "self":
-        raise TypeError("route form must begin with a `self` parameter")
-
-    if len(params) > 1:
-        return _compile_opdef_route(route, compile_subject, params)
-
-    result = route.form(compile_subject)
-    if isinstance(result, (OpDef, Scalar, Collection)) or _to_opref(result) is not None:
-        return _compile_opdef_route(route, compile_subject, params)
-
-    return result
-
-
-def _compile_opdef_route(
-    route: Route,
-    library: Library,
-    params: list[inspect.Parameter],
-) -> OpDef:
-
-    try:
-        hints = get_type_hints(route.form, globalns=route.form.__globals__)
-    except (NameError, TypeError):
-        hints = {}
-
-    injected_names = _INJECTED_ROUTE_PARAM_NAMES
+def _compile_opdef_route(route: Route, subject: object, *, allow_literal: bool = False):
+    params = list(route._bound_signature().parameters.values())
     form = route.form
-    uses_autograph = not any(param.name in injected_names for param in params[1:])
-    if uses_autograph:
-        form = _autograph.transform(route.form, source=route.source)
+    if params and not any(param.name in _INJECTED_ROUTE_PARAM_NAMES for param in params):
+        form = _autograph.transform(form, source=route.source)
 
-    arg_names = _route_arg_param_names(params, skip_first_self=True)
+    arg_names, result = _invoke_opdef(form, params, subject)
+    if (
+        allow_literal
+        and not params
+        and not isinstance(result, (ContextResult, OpDef, State, OpRef, Ref))
+    ):
+        return result
 
-    with _scoped_context(_lower_route_value) as cxt:
-        args: list[Scalar] = []
-        kwargs: dict[str, Scalar] = {}
-        for idx, param in enumerate(params[1:], start=1):
-            if param.kind == param.VAR_POSITIONAL or param.kind == param.VAR_KEYWORD:
-                raise TypeError("variadic route parameters are not supported in TinyChain route compilation")
-            if param.name in injected_names:
-                if idx != 1:
-                    raise TypeError(
-                        f"reserved parameter '{param.name}' must be the first argument after self"
-                    )
-                injected = cxt
-                if param.kind == param.KEYWORD_ONLY:
-                    kwargs[param.name] = injected
-                else:
-                    args.append(injected)
-                continue
-            annotation = hints.get(param.name, param.annotation)
-            placeholder = scalar_for_hint(param.name, _runtime_type_hint(annotation, default=Value))
-            if param.kind == param.KEYWORD_ONLY:
-                kwargs[param.name] = placeholder
-            else:
-                args.append(placeholder)
-        cxt._reserve(arg_names)
-        result = form(library, *args, **kwargs)
-        if cxt.form() and not isinstance(result, ContextResult):
-            result = cxt.result(result)
-
-    return _finish_opdef(
-        route.method,
-        arg_names,
-        result,
-        _allowed_inputs_from_params(route, params),
-        inline=True,
-    )
+    allowed = _allowed_inputs(route.method, arg_names)
+    return _finish_opdef(route.method, arg_names, result, allowed)
 
 
 def _validate_opdef_method(method: str, opdef: OpDef) -> None:
@@ -787,22 +613,12 @@ def _validate_opdef_method(method: str, opdef: OpDef) -> None:
         raise ValueError(f"route method {method} does not match OpDef {expected}")
 
 
-def _allowed_inputs_from_params(route: Route, params: list[inspect.Parameter]) -> set[str]:
-    arg_names = _route_arg_param_names(params, skip_first_self=True)
-
-    if route.method == "GET":
-        return {arg_names[0]} if arg_names else {"key"}
-    if route.method == "PUT":
-        if len(arg_names) >= 2:
-            return {arg_names[0], arg_names[1]}
-        if len(arg_names) == 1:
-            return {arg_names[0]}
-        return {"key", "value"}
-    if route.method == "DELETE":
-        return {arg_names[0]} if arg_names else {"key"}
-    if route.method == "POST":
-        return set(arg_names)
-    return set()
+def _allowed_inputs(method: str, names: list[str]) -> set[str]:
+    if method in ("GET", "DELETE"):
+        return {names[0]} if names else {"key"}
+    if method == "PUT":
+        return set(names[:2]) if names else {"key", "value"}
+    return set(names)
 
 
 def _validate_opdef(opdef: OpDef, allowed_inputs: set[str]) -> None:
@@ -819,50 +635,6 @@ def _validate_opdef(opdef: OpDef, allowed_inputs: set[str]) -> None:
         raise ValueError(f"OpDef depends on undefined input(s): {refs}")
 
 
-def _inline_opref_refs(opdef: OpDef) -> OpDef:
-    form_map = {name: scalar for name, scalar in opdef.form}
-
-    def resolve_scalar(scalar: Scalar) -> Scalar:
-        scalar_form = form_of(scalar)
-        if isinstance(scalar_form, TCRef):
-            ref_form = form_of(scalar_form)
-            if isinstance(ref_form, Scalar) and not isinstance(ref_form, TCRef):
-                op_scalar = ref_form
-            else:
-                op_scalar = None
-        else:
-            op_scalar = None
-
-        if isinstance(op_scalar, Scalar):
-            op_form = form_of(op_scalar)
-            if isinstance(op_form, TCRef) and isinstance(form_of(op_form), IdRef):
-                target_id = form_of(op_form)
-                target = form_map.get(target_id.name)
-                target_form = form_of(target) if target is not None else None
-                if isinstance(target_form, TCRef) and isinstance(form_of(target_form), StateOpRef):
-                    return Scalar._from_opref(TCRef(form_of(target_form)))
-
-        if isinstance(scalar_form, OpDef):
-            return Scalar(_inline_opref_refs(scalar_form))
-        if isinstance(scalar_form, dict):
-            return scalar_map_of({key: resolve_scalar(value) for key, value in scalar_form.items()})
-        if isinstance(scalar_form, (list, tuple)):
-            return scalar_tuple_of([resolve_scalar(value) for value in scalar_form])
-        return scalar
-
-    resolved_form = [(name, resolve_scalar(scalar)) for name, scalar in opdef.form]
-    if isinstance(opdef, GetOpDef):
-        return GetOpDef(opdef.key, resolved_form)
-    if isinstance(opdef, PutOpDef):
-        return PutOpDef(opdef.key, opdef.value, resolved_form)
-    if isinstance(opdef, DeleteOpDef):
-        return DeleteOpDef(opdef.key, resolved_form)
-    if isinstance(opdef, PostOpDef):
-        return PostOpDef(resolved_form)
-
-    raise TypeError(f"unsupported OpDef type {type(opdef).__name__}")
-
-
 def install(
     library: Library | type[Library],
     *,
@@ -871,151 +643,64 @@ def install(
     kernel: Optional[object] = None,
     data_dir: Optional[pathlib.Path] = None,
     token: object | None = None,
-) -> object:
-    library_cls = _library_class(library)
-    _validate_library_class(library_cls)
-    # Identity is class-authoritative; the install definition is derived from
-    # the class, so instance-level mutation cannot change what is installed.
-
-    if wasm is not None:
-        if library_cls._root != _LIB_ROOT_URI:
-            raise TypeError("WASM installation is supported only for Library")
-        if remote is not None:
-            from .host import Host
-
-            module = wasm.read_bytes()
-            if not module:
-                raise RuntimeError(f"WASM binary {wasm} is empty")
-            if isinstance(remote, Host):
-                host = remote if token is None else Host(remote.__uri__.absolute(), token=token)
-            else:
-                host = Host(str(remote), token=token)
-            return host.request(
-                "PUT",
-                _LIB_ROOT_URI.path,
-                body=module,
-                headers=(("content-type", "application/wasm"),),
-            )
-        return _install_wasm_library(
-            wasm,
-            kernel=kernel,
-            data_dir=data_dir,
-            token=token,
-        )
-
-    if _bearer_token(token) is None and remote is None:
-        raise ValueError("expected `token` for library installs")
-
-    definition = library_definition(library)
-    from .classdef import _CLASS_ROOT_URI, class_definition
-    classes = [class_definition(cls) for cls in (getattr(library_cls, "classes", ()) or ())]
-
-    if remote is not None:
-        for class_body in classes:
-            _submit_remote_definition(remote, _CLASS_ROOT_URI.path, class_body, token=token)
-        return _submit_remote_definition(remote, library_cls._root.path, definition, token=token)
-
-    kernel = _kernel_for_library_install(kernel=kernel, data_dir=data_dir, token=token)
-    bearer_token = _bearer_token(token)
-    if bearer_token is None:
-        raise ValueError("expected `token` for library installs")
-    for class_body in classes:
-        _submit_local_definition(
-            kernel,
-            _CLASS_ROOT_URI.path,
-            class_body,
-            bearer_token=bearer_token,
-        )
-    return _submit_local_definition(kernel, library_cls._root.path, definition, bearer_token=bearer_token)
-
-
-def library_definition(library: Library | type[Library]) -> dict:
-    """Return the canonical v1-style JSON definition of a Library."""
-    return compile_ir(library)
-
-
-def _submit_remote_definition(
-    remote: object, root: str, definition: dict, *, token: object | None
-) -> object:
+) -> None:
+    """Install a library or service, raising an exception if the request fails."""
+    from .executor import Executor
     from .host import Host
 
-    if isinstance(remote, Host):
-        host = remote if token is None else Host(remote.__uri__.absolute(), token=token)
+    library_cls = _library_class(library)
+    _validate_library_class(library_cls)
+    if wasm is not None and library_cls._root != _LIB_ROOT_URI:
+        raise TypeError("WASM installation is supported only for Library")
+
+    bearer = _bearer_token(token)
+    if bearer is None and remote is None:
+        raise ValueError("expected `token` for library installs")
+
+    if wasm is None:
+        from .classdef import _CLASS_ROOT_URI
+
+        installs = [
+            (_CLASS_ROOT_URI.path, cls.definition())
+            for cls in (getattr(library_cls, "classes", ()) or ())
+        ]
+        installs.append((library_cls._root.path, compile_ir(library)))
+        headers = ()
     else:
-        host = Host(str(remote), token=token)
-    return host.request("PUT", root, body=definition)
+        installs = [(_LIB_ROOT_URI.path, wasm)]
+        headers = (("content-type", "application/wasm"),)
+
+    def submit(request, headers):
+        for root, body in installs:
+            request("PUT", root, body=body, headers=headers)
+
+    if remote is not None:
+        host = remote if isinstance(remote, Host) else Host(str(remote))
+        authorization = (("authorization", f"Bearer {bearer}"),) if bearer else ()
+        submit(host.request, (*headers, *authorization))
+    else:
+        with _kernel_for_library_install(kernel=kernel, data_dir=data_dir, token=token) as kernel:
+            submit(Executor(kernel=kernel, bearer_token=bearer).dispatch, headers)
 
 
+@contextmanager
 def _kernel_for_library_install(
     *,
     kernel: object | None,
     data_dir: pathlib.Path | None,
     token: object | None,
-) -> object:
+) -> Iterator[object]:
     if kernel is not None:
-        return kernel
+        yield kernel
+        return
 
     if data_dir is None:
         raise ValueError("expected either `kernel` or `data_dir`")
 
     from . import _local
 
-    return _local.local_kernel(data_dir=str(data_dir), token=token)
-
-
-def _header_value(response: object, name: str) -> str | None:
-    headers = getattr(response, "headers", None)
-    if not headers:
-        return None
-
-    needle = name.lower()
-    for key, value in headers:
-        if str(key).lower() == needle:
-            return str(value)
-    return None
-
-
-def _submit_local_definition(kernel: object, root: str, definition: dict, *, bearer_token: str) -> object:
-    from . import _local
-
-    if len(definition) != 1:
-        raise ValueError("an application definition must contain exactly one URI")
-    identity, body = next(iter(definition.items()))
-    body = json.dumps([ValueLink(identity).to_json(), body], separators=(",", ":"))
-    request = _local.kernel_request(
-        "PUT",
-        root,
-        [("authorization", f"Bearer {bearer_token}"), ("content-type", "application/json")],
-        _local.state_handle(body),
-    )
-    return kernel.dispatch(request)
-
-
-def _install_wasm_library(
-    wasm_path: pathlib.Path,
-    *,
-    kernel: Optional[object] = None,
-    data_dir: Optional[pathlib.Path] = None,
-    token: object | None = None,
-) -> object:
-    bearer_token = _bearer_token(token)
-    if bearer_token is None:
-        raise ValueError("expected `token` for WASM installs")
-
-    kernel = _kernel_for_library_install(
-        kernel=kernel,
-        data_dir=data_dir,
-        token=token,
-    )
-    module = wasm_path.read_bytes()
-    if not module:
-        raise RuntimeError(f"WASM binary {wasm_path} is empty")
-    from . import _local
-
-    request = _local.kernel_request(
-        "PUT",
-        _LIB_ROOT_URI.path,
-        [("authorization", f"Bearer {bearer_token}"), ("content-type", "application/wasm")],
-        _local.state_handle(module),
-    )
-    return kernel.dispatch(request)
+    kernel = _local.local_kernel(data_dir=str(data_dir), token=token)
+    try:
+        yield kernel
+    finally:
+        kernel.shutdown()

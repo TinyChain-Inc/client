@@ -222,8 +222,11 @@ def artifact_manifest_from_program(
     )
 
 
+_artifact_encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
+
+
 def canonical_artifact_json(payload: object) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return _artifact_encoder.encode(payload)
 
 
 def artifact_digest_input(
@@ -243,13 +246,19 @@ def compute_artifact_digest(
     manifest: DerivativeArtifactManifest,
     program: object,
 ) -> str:
-    if manifest.digest_algorithm != "sha256":
+    return _artifact_digest(artifact_digest_input(manifest, program), manifest.digest_algorithm)
+
+
+def _artifact_digest(payload: ArtifactPayload, algorithm: str) -> str:
+    if algorithm != "sha256":
         raise ArtifactError(
             "unsupported_digest_algorithm",
-            f"unsupported artifact digest algorithm {manifest.digest_algorithm!r}",
+            f"unsupported artifact digest algorithm {algorithm!r}",
         )
-    canonical_payload = canonical_artifact_json(artifact_digest_input(manifest, program))
-    return hashlib.sha256(canonical_payload.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256()
+    for chunk in _artifact_encoder.iterencode(payload):
+        digest.update(chunk.encode("utf-8"))
+    return digest.hexdigest()
 
 
 def attach_artifact_digest(
@@ -265,11 +274,7 @@ def artifact_payload(
     program: object,
 ) -> ArtifactPayload:
     payload = artifact_digest_input(manifest, program)
-    artifact_digest = hashlib.sha256(
-        canonical_artifact_json(payload).encode("utf-8")
-    ).hexdigest()
-    payload["manifest"]["artifact_digest"] = artifact_digest
-    json.dumps(payload)
+    payload["manifest"]["artifact_digest"] = _artifact_digest(payload, manifest.digest_algorithm)
     return payload
 
 

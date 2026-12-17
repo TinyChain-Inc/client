@@ -9,17 +9,8 @@ import shutil
 import os
 from typing import Callable, Iterable, Optional, Tuple, TypeVar
 
-from .codec import decode_payload, decode_response_body
-
 _T = TypeVar("_T")
 
-
-def decode_json_body(response: "object"):
-    return decode_response_body(response)
-
-
-def response_json(response: "object"):
-    return decode_json_body(response)
 
 def cargo_command() -> str | None:
     preferred = os.path.expanduser("~/.cargo/bin/cargo")

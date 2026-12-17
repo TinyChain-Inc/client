@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import tinychain as tc
 
+from .support import inspect_ir
+
 
 def test_route_decorators_return_typed_refs():
     class A(tc.Library):
@@ -25,9 +27,4 @@ def test_standalone_decorator_lowers_runtime_ref_to_canonical_ir():
     def auth_context() -> tc.Ref:
         return tc.auth.context()
 
-    assert auth_context.to_json() == {
-        "/state/scalar/op/get": [
-            "key",
-            [["result", {"/host/auth/context": [None]}]],
-        ]
-    }
+    assert inspect_ir(auth_context) == ('GET', ('key',), [('result', ('GET', '/host/auth/context', None))])

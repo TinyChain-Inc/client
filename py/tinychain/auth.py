@@ -6,7 +6,8 @@ import importlib.util
 import sys
 import time
 from dataclasses import dataclass
-from typing import Sequence
+from itertools import islice
+from typing import Iterable, Iterator, Sequence
 
 from .uri import URI
 
@@ -26,6 +27,39 @@ def bearer_token(token: object | None = None) -> str | None:
         return None
     bearer = getattr(token, "bearer_token", None)
     return str(bearer) if bearer is not None else None
+
+
+def _header_pairs(headers: Iterable[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    if not headers:
+        return ()
+
+    from tinychain_local import _MAX_REQUEST_HEADERS
+
+    fields = headers if isinstance(headers, tuple) else tuple(islice(headers, _MAX_REQUEST_HEADERS + 1))
+    if len(fields) > _MAX_REQUEST_HEADERS:
+        raise ValueError("too many request headers")
+
+    return fields
+
+
+def _request_headers(
+    headers: Iterable[tuple[str, str]] | None,
+    token: str | None,
+    defaults: Iterable[tuple[str, str]] = (),
+) -> Iterator[tuple[str, str]]:
+    names = set()
+    for name, value in headers or ():
+        names.add(name.lower())
+        yield name, value
+
+    for name, value in defaults:
+        if name not in names:
+            if name == "authorization":
+                token = None
+            yield name, value
+
+    if token and "authorization" not in names:
+        yield "authorization", f"Bearer {token}"
 
 
 def context():
@@ -71,10 +105,7 @@ def _actor(rjwt, actor_id: str, secret_key_b64: str | None, alg: str):
         key = base64.b64decode(secret_key_b64)
         return rjwt.Actor.with_keypair(actor_id, key, alg)
 
-    if alg == "falcon512" and hasattr(rjwt.Actor, "new_falcon512"):
-        return rjwt.Actor.new_falcon512(actor_id)
-
-    return rjwt.Actor(actor_id)
+    return rjwt.Actor(actor_id, alg=alg)
 
 
 def mint_rjwt_token(

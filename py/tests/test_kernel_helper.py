@@ -1,13 +1,14 @@
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import pytest
 
 import tinychain as tc
 import tinychain._local as tc_local
-from tinychain.library import library_definition
+from tinychain.library import compile_ir
+
+from .support import inspect_ir
 
 _TOKEN = SimpleNamespace(
     host="/host",
@@ -20,26 +21,20 @@ _TOKEN = SimpleNamespace(
 
 def _use_kernel_handle(monkeypatch, handle: type) -> None:
     monkeypatch.setattr(tc_local, "kernel_handle", lambda: handle)
-    monkeypatch.setattr(tc_local, "state_handle", lambda value: value)
-    monkeypatch.setattr(
-        tc_local,
-        "kernel_request",
-        lambda method, path, headers, body: (method, path, headers, body),
-    )
 
 
 def test_with_library_passes_only_the_canonical_literal(tmp_path, monkeypatch):
     class FakeKernelHandle:
         calls: list[tuple[object | None, str | None, str | None]] = []
-        request: tuple | None = None
+        sent: dict | None = None
 
         @classmethod
         def local(cls, *, token=None, data_dir=None, workspace=None):
             cls.calls.append((token, data_dir, workspace))
             return cls()
 
-        def dispatch(self, request):
-            type(self).request = request
+        def request(self, method, path, *, headers=None, body=None):
+            type(self).sent = body
 
     _use_kernel_handle(monkeypatch, FakeKernelHandle)
 
@@ -54,9 +49,8 @@ def test_with_library_passes_only_the_canonical_literal(tmp_path, monkeypatch):
 
     assert isinstance(tc.kernel.with_library(A(), data_dir=tmp_path, token=_TOKEN), FakeKernelHandle)
     token, data_dir, workspace = FakeKernelHandle.calls.pop()
-    literal = library_definition(A())
-    identity, definition = next(iter(literal.items()))
-    assert json.loads(FakeKernelHandle.request[3]) == [tc.Link(identity).to_json(), definition]
+    literal = compile_ir(A())
+    assert inspect_ir(FakeKernelHandle.sent) == inspect_ir(literal)
     assert token is _TOKEN
     assert data_dir == str(tmp_path)
     assert workspace == str(tmp_path.with_name(f"{tmp_path.name}-workspace"))
@@ -70,8 +64,8 @@ def test_with_library_compiles_authority_into_dependency_reference(tmp_path, mon
         def local(cls, **_kwargs):
             return cls()
 
-        def dispatch(self, request):
-            type(self).definition = json.loads(request[3])
+        def request(self, method, path, *, headers=None, body=None):
+            type(self).definition = body
 
     _use_kernel_handle(monkeypatch, FakeKernelHandle)
 
@@ -96,8 +90,8 @@ def test_with_library_compiles_authority_into_dependency_reference(tmp_path, mon
             return self.remote.ping(name=name)
 
     tc.kernel.with_library(Local(), data_dir=tmp_path, token=_TOKEN)
-    encoded = json.dumps(FakeKernelHandle.definition, separators=(",", ":"))
-    assert "https://api.example.test/lib/example-devco/remote/0.1.0/ping" in encoded
+    route = FakeKernelHandle.definition[Local.class_id().path]["ping"]
+    assert inspect_ir(route.form[-1][1])[:2] == ("GET", "https://api.example.test/lib/example-devco/remote/0.1.0/ping")
 
 
 def test_with_library_installs_classes_before_linking_the_library(tmp_path, monkeypatch):
@@ -108,8 +102,8 @@ def test_with_library_installs_classes_before_linking_the_library(tmp_path, monk
         def local(cls, **_kwargs):
             return cls()
 
-        def dispatch(self, request):
-            type(self).requests.append(request)
+        def request(self, method, path, *, headers=None, body=None):
+            type(self).requests.append((path, body))
 
     _use_kernel_handle(monkeypatch, FakeKernelHandle)
 
@@ -126,9 +120,9 @@ def test_with_library_installs_classes_before_linking_the_library(tmp_path, monk
 
     tc.kernel.with_library(Geometry(), data_dir=tmp_path, token=_TOKEN)
 
-    assert [request[1] for request in FakeKernelHandle.requests] == ["/class", "/lib"]
-    library_put = json.loads(FakeKernelHandle.requests[-1][3])
-    assert library_put[1]["point"] == {Point.class_id().path: []}
+    assert [path for path, _ in FakeKernelHandle.requests] == ["/class", "/lib"]
+    library_put = FakeKernelHandle.requests[-1][1]
+    assert inspect_ir(library_put[Geometry.class_id().path]["point"]) == Point.class_id().path
 
 
 def test_with_library_rejects_dependency_override_argument(tmp_path):

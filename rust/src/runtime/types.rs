@@ -1,315 +1,220 @@
-use std::fmt;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use futures::TryStreamExt;
+use futures::stream::BoxStream;
 use pyo3::prelude::*;
-use pyo3::types::PyString;
-use tc_ir::IntoView;
+use tc_collection::{
+    CollectionType, CollectionView, TensorItem, TensorItems, collection::CollectionSchema,
+};
+use tc_error::{TCError, TCResult};
+use tc_state::StateView;
+use tinychain::kernel::{NativeResponse, ResponseNode};
 
-use super::wire::parse_method;
-use crate::Method;
-#[derive(Clone)]
-pub struct PyKernelConfig {
-    pub data_dir: Option<PathBuf>,
-    pub workspace: Option<PathBuf>,
-    pub host_id: String,
-    pub limits: crate::HostLimits,
-}
+use crate::{
+    native::{Budget, DEFAULT_LIMIT, Error, project},
+    rows::CollectionRows,
+};
 
-impl Default for PyKernelConfig {
-    fn default() -> Self {
-        Self {
-            data_dir: None,
-            workspace: None,
-            host_id: "tc-py-host".to_string(),
-            limits: crate::HostLimits::default(),
-        }
-    }
-}
-
-pub(super) fn apply_config_overrides(
-    mut config: PyKernelConfig,
-    request_ttl_secs: Option<u64>,
-    max_request_bytes_unauth: Option<usize>,
-) -> PyKernelConfig {
-    if let Some(secs) = request_ttl_secs.filter(|value| *value > 0) {
-        config.limits.transaction_ttl = std::time::Duration::from_secs(secs);
-    }
-    if let Some(max_bytes) = max_request_bytes_unauth.filter(|value| *value > 0) {
-        config.limits.ingress.request_body_bytes = max_bytes;
-    }
-    config
-}
-
-#[pyclass(name = "StateHandle", from_py_object)]
-#[derive(Clone)]
+#[pyclass(name = "StateHandle")]
 pub struct PyStateHandle {
-    inner: StateHandle,
-}
-
-enum StateHandle {
-    Python(Py<PyAny>),
-    Native(Box<NativeState>),
-}
-
-impl Clone for StateHandle {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Python(value) => Python::attach(|py| Self::Python(value.clone_ref(py))),
-            Self::Native(native) => Self::Native(native.clone()),
-        }
-    }
-}
-
-#[derive(Clone)]
-struct NativeState {
-    state: crate::State,
-    txn: crate::TxnHandle,
-    runtime: Arc<tokio::runtime::Runtime>,
-    pending: Option<Arc<PendingRequest>>,
-}
-
-struct PendingRequest {
-    pending: Mutex<Option<crate::KernelRequestGuard>>,
-    deadline: crate::Deadline,
-}
-
-impl PendingRequest {
-    fn ensure_active(&self) -> PyResult<()> {
-        if !self.deadline.is_expired() {
-            return Ok(());
-        }
-
-        let mut pending = self.pending.lock().expect("request lock");
-        if pending.is_none() {
-            return Ok(());
-        }
-        let err = self.deadline.exceeded();
-        pending.take();
-        Err(super::tc_error(err))
-    }
-
-    fn discard(&self) {
-        self.pending.lock().expect("request lock").take();
-    }
-
-    fn take(&self) -> Option<crate::KernelRequestGuard> {
-        self.pending.lock().expect("request lock").take()
-    }
-}
-
-#[pymethods]
-impl PyStateHandle {
-    #[new]
-    pub fn new(value: Py<PyAny>) -> Self {
-        Self {
-            inner: StateHandle::Python(value),
-        }
-    }
-
-    pub fn clone_handle(&self) -> Self {
-        self.clone()
-    }
-
-    pub fn value(&self) -> PyResult<Py<PyAny>> {
-        let native = match &self.inner {
-            StateHandle::Python(value) => {
-                return Python::attach(|py| Ok(value.clone_ref(py)));
-            }
-            StateHandle::Native(native) => native.as_ref(),
-        };
-        let NativeState {
-            state,
-            txn,
-            runtime,
-            pending,
-        } = native;
-
-        if let Some(pending) = pending {
-            pending.ensure_active()?;
-        }
-        let encoded = super::wait(runtime, {
-            let state = state.clone();
-            let txn = txn.clone();
-            async move {
-                let view = state.into_view(txn).await.map_err(|err| err.to_string())?;
-                let stream = destream_json::encode(view).map_err(|err| err.to_string())?;
-                stream
-                    .try_fold(Vec::new(), |mut bytes, chunk| async move {
-                        bytes.extend_from_slice(&chunk);
-                        Ok(bytes)
-                    })
-                    .await
-                    .map_err(|err| err.to_string())
-            }
-        });
-        let bytes = match encoded {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                if let Some(pending) = pending {
-                    pending.discard();
-                }
-                return Err(pyo3::exceptions::PyValueError::new_err(error.to_string()));
-            }
-        };
-        if let Some(pending) = pending {
-            if let Some(guard) = pending.take() {
-                super::wait(runtime, guard.finish_success()).map_err(super::tc_error)?;
-            }
-        }
-        Python::attach(|py| {
-            Ok(PyString::new(py, &String::from_utf8_lossy(&bytes))
-                .into_any()
-                .unbind())
-        })
-    }
+    response: NativeResponse,
+    runtime: Arc<crate::Runtime>,
 }
 
 impl PyStateHandle {
-    pub(crate) fn from_terminal_state(
-        state: crate::State,
-        guard: crate::KernelRequestGuard,
-        runtime: Arc<tokio::runtime::Runtime>,
-    ) -> Self {
-        let deadline = guard.deadline();
-        let txn = guard.txn().clone();
-        Self {
-            inner: StateHandle::Native(Box::new(NativeState {
-                state,
-                txn,
-                runtime: Arc::clone(&runtime),
-                pending: Some(Arc::new(PendingRequest {
-                    pending: Mutex::new(Some(guard)),
-                    deadline,
-                })),
-            })),
-        }
+    pub(super) fn new(response: NativeResponse, runtime: Arc<crate::Runtime>) -> Self {
+        Self { response, runtime }
     }
 
-    pub(crate) fn is_native(&self) -> bool {
-        matches!(&self.inner, StateHandle::Native(_))
-    }
-
-    pub(crate) fn take_native_state(
+    fn tensor_cursor(
         &self,
-        runtime: &tokio::runtime::Runtime,
-    ) -> PyResult<Option<crate::State>> {
-        let StateHandle::Native(native) = &self.inner else {
-            return Ok(None);
-        };
-        if let Some(pending) = &native.pending {
-            pending.ensure_active()?;
-            if let Some(guard) = pending.take() {
-                super::wait(runtime, guard.finish_success()).map_err(super::tc_error)?;
+        select: impl FnOnce(&ResponseNode<'_>) -> TCResult<()>,
+        stream: impl FnOnce(TensorItems) -> TCResult<BoxStream<'static, TCResult<TensorItem>>>
+        + Send
+        + 'static,
+    ) -> PyResult<CollectionRows> {
+        self.response
+            .inspect(select)
+            .map_err(project::iteration_error)?;
+
+        let read = self.response.stream(move |view, deadline| {
+            let StateView::Collection(CollectionView::Tensor(view)) = view else {
+                unreachable!("the retained result has a Tensor schema");
+            };
+
+            stream(view.into_elements(move || deadline.check()))
+        });
+
+        let (deadline, items) =
+            super::wait(&self.runtime, read)?.map_err(project::iteration_error)?;
+
+        Ok(CollectionRows::from_tensor(
+            items,
+            Arc::clone(&self.runtime),
+            deadline,
+            DEFAULT_LIMIT,
+        ))
+    }
+
+    fn project(
+        &self,
+        py: Python<'_>,
+        node: ResponseNode<'_>,
+        budget: &Budget,
+        typed: bool,
+    ) -> PyResult<Py<PyAny>> {
+        budget.admit_state()?;
+        let child = |node| self.project(py, node, budget, typed);
+        if let Some(scalar) = node.scalar() {
+            return project::response_scalar(py, scalar, budget, typed);
+        }
+
+        if let Some(class) = node.class() {
+            return project::response_class(py, class, budget);
+        }
+
+        let node = match node.into_elements() {
+            Ok(items) => {
+                let form = project::sequence(py, items, child)?;
+                return project::response_tuple(py, form, typed);
             }
+            Err(node) => node,
+        };
+
+        let node = match node.into_entries() {
+            Ok(entries) => {
+                let form = project::mapping(py, entries, budget, child)?;
+                return project::response_map(py, form, typed);
+            }
+            Err(node) => node,
+        };
+
+        if let Some(class) = node.collection_class() {
+            let response = node.retain().map_err(super::tc_error)?;
+            return project::collection(py, class, Self::new(response, Arc::clone(&self.runtime)));
         }
-        Ok(Some(native.state.clone()))
-    }
-}
 
-#[pyclass(name = "KernelRequest", from_py_object)]
-#[derive(Clone)]
-pub struct PyKernelRequest {
-    pub(super) method: Method,
-    pub(super) path: String,
-    pub(super) headers: Vec<(String, String)>,
-    pub(super) body: Option<PyStateHandle>,
-}
-
-impl fmt::Debug for PyKernelRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KernelRequest")
-            .field("method", &self.method.as_str())
-            .field("path", &self.path)
-            .field("headers", &self.headers)
-            .finish()
+        Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "embedded projection of a Class instance is unsupported",
+        ))
     }
 }
 
 #[pymethods]
-impl PyKernelRequest {
-    #[new]
-    pub fn new(
-        method: &str,
-        path: &str,
-        headers: Option<Vec<(String, String)>>,
-        body: Option<PyStateHandle>,
-    ) -> PyResult<Self> {
-        Ok(Self {
-            method: parse_method(method)?,
-            path: path.to_string(),
-            headers: headers.unwrap_or_default(),
-            body,
-        })
+impl PyStateHandle {
+    #[pyo3(signature = (typed = false))]
+    pub fn value(&self, typed: bool) -> PyResult<Py<PyAny>> {
+        super::wait(
+            &self.runtime,
+            self.response.project(|node| {
+                Python::attach(|py| {
+                    self.project(py, node, &Budget::new(DEFAULT_LIMIT), typed)
+                        .map_err(|error| {
+                            let error = Error::from(error);
+                            let Some(failure) = error.projection_failure() else {
+                                return Box::new((
+                                    TCError::conflict("response projection failed"),
+                                    error.into(),
+                                ));
+                            };
+
+                            let error = super::tc_error(failure.clone());
+                            Box::new((failure, error))
+                        })
+                })
+            }),
+        )?
+        .map_err(super::tc_error)?
     }
 
     #[getter]
-    pub fn method(&self) -> &'static str {
-        self.method.as_str()
+    fn schema(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        self.response
+            .inspect(|node| {
+                let result = match node.collection_schema()? {
+                    Some(schema) => {
+                        let (_, schema) = <(pathlink::PathBuf, tc_value::Value)>::from(schema);
+                        project::materialized_value(py, &schema, &Budget::new(DEFAULT_LIMIT))
+                            .map_err(project::response_error)
+                    }
+                    None => Err(pyo3::exceptions::PyAttributeError::new_err(
+                        "expected a collection result",
+                    )),
+                };
+
+                Ok(result)
+            })
+            .map_err(super::tc_error)?
     }
 
-    #[getter]
-    pub fn path(&self) -> &str {
-        &self.path
+    fn tensor_info(&self) -> PyResult<(String, Vec<u64>, Option<usize>)> {
+        self.response
+            .inspect(|node| {
+                Ok(match node.collection_schema()? {
+                    Some(CollectionSchema::Tensor(schema)) => Ok(project::tensor_info(
+                        schema.dtype(),
+                        schema.shape(),
+                        schema.sparse_axis(),
+                    )),
+                    _ => Err(pyo3::exceptions::PyTypeError::new_err(
+                        "expected native Tensor",
+                    )),
+                })
+            })
+            .map_err(super::tc_error)?
     }
 
-    #[getter]
-    pub fn headers(&self) -> Vec<(String, String)> {
-        self.headers.clone()
+    fn tensor_elements(&self) -> PyResult<CollectionRows> {
+        self.tensor_cursor(
+            |node| match node.collection_class() {
+                Some(CollectionType::Tensor(_)) => Ok(()),
+                _ => Err(TCError::bad_request("expected a Tensor result")),
+            },
+            |items| Ok(items.into_elements()),
+        )
     }
 
-    #[getter]
-    pub fn body(&self) -> Option<PyStateHandle> {
-        self.body.clone()
-    }
-}
+    #[pyo3(signature = (keys_only=None))]
+    fn tensor_items(&self, keys_only: Option<bool>) -> PyResult<CollectionRows> {
+        self.tensor_cursor(
+            |node| {
+                let Some(CollectionSchema::Tensor(schema)) = node.collection_schema()? else {
+                    return Err(TCError::bad_request("expected a Tensor result"));
+                };
 
-impl PyKernelRequest {
-    pub(crate) fn method_enum(&self) -> Method {
-        self.method
-    }
-
-    pub(crate) fn path_owned(&self) -> String {
-        self.path.clone()
-    }
-}
-
-#[pyclass(name = "Response", from_py_object)]
-#[derive(Clone)]
-pub struct PyResponse {
-    status: u16,
-    pub(super) headers: Vec<(String, String)>,
-    body: Option<PyStateHandle>,
-}
-
-#[pymethods]
-impl PyResponse {
-    #[new]
-    pub fn new(
-        status: u16,
-        headers: Option<Vec<(String, String)>>,
-        body: Option<PyStateHandle>,
-    ) -> Self {
-        Self {
-            status,
-            headers: headers.unwrap_or_default(),
-            body,
-        }
+                TensorItems::validate_iteration(schema.shape(), schema.sparse_axis(), keys_only)
+            },
+            move |items| {
+                items
+                    .into_items(keys_only, DEFAULT_LIMIT)
+                    .map_err(|failure| failure.0)
+            },
+        )
     }
 
-    #[getter]
-    pub fn status(&self) -> u16 {
-        self.status
-    }
+    fn rows(&self) -> PyResult<CollectionRows> {
+        let key_width = self
+            .response
+            .inspect(|node| match node.collection_schema()? {
+                Some(CollectionSchema::BTree(_)) => Ok(None),
+                Some(CollectionSchema::Table(schema)) => Ok(Some(schema.key().len())),
+                _ => Err(TCError::bad_request("expected a BTree or Table result")),
+            })
+            .map_err(super::tc_error)?;
 
-    #[getter]
-    pub fn headers(&self) -> Vec<(String, String)> {
-        self.headers.clone()
-    }
+        let read = self.response.stream(|view, _| match view {
+            StateView::Collection(CollectionView::BTree(view)) => Ok(view.into_parts().1),
+            StateView::Collection(CollectionView::Table(view)) => Ok(view.into_parts().1),
+            _ => unreachable!("the retained result has a row schema"),
+        });
 
-    #[getter]
-    pub fn body(&self) -> Option<PyStateHandle> {
-        self.body.clone()
+        let (deadline, rows) = super::wait(&self.runtime, read)?.map_err(super::tc_error)?;
+
+        Ok(CollectionRows::from_native_rows(
+            rows,
+            key_width,
+            Arc::clone(&self.runtime),
+            deadline,
+            DEFAULT_LIMIT,
+        ))
     }
 }

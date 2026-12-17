@@ -19,8 +19,10 @@ from tinychain.autodiff import (
     generate,
 )
 from tinychain.autodiff.seed import SeedValidator
-from tinychain.library import library_definition
-from tests.autodiff_execution import NumpyAutodiffDispatcher
+from tinychain.library import compile_ir
+
+from .autodiff_execution import NumpyAutodiffDispatcher
+from .support import inspect_ir
 
 
 def _typespec(shape, dtype="f32"):
@@ -115,13 +117,11 @@ def test_compile_resolves_symbolic_route_shapes_from_explicit_bindings():
 
     compiled = compile_derivative_program(program, symbol_bindings={"N": 2, "D": 3})
 
-    assert compiled.opdef.to_json() == {
-        "/state/scalar/op/post": [
-            ["d0", {"$seed/reshape": {"shape": [2, 1]}}],
-            ["d1", {"$d0/broadcast": {"shape": [2, 3]}}],
-            ["result", [{"$d1": []}]],
-        ]
-    }
+    assert inspect_ir(compiled.opdef) == (
+        'POST',
+        (),
+        [('d0', ('POST', '$seed/reshape', {'shape': [2, 1]})), ('d1', ('POST', '$d0/broadcast', {'shape': [2, 3]})), ('result', [('ID', 'd1')])],
+    )
 
 
 def test_execution_library_defers_symbolic_shape_params_to_runtime():
@@ -154,16 +154,11 @@ def test_execution_library_defers_symbolic_shape_params_to_runtime():
         "__tc_shape_M": "M",
         "__tc_shape_N": "N",
     }
-    assert library_definition(library_cls) == {
-        "/lib/autodiff-devco/symbolic_shape_derivative_execution/0.1.0": {
-            "execute": {
-                "/state/scalar/op/post": [
-                    ["d0", {"$seed/reshape": {"shape": [{"$__tc_shape_M": []}, {"$__tc_shape_N": []}]}}],
-                    ["result", [{"$d0": []}]],
-                ]
-            }
-        }
-    }
+    execute = compile_ir(library_cls)[library_cls.class_id().path]["execute"]
+    assert inspect_ir(execute) == ("POST", (), [
+        ("d0", ("POST", "$seed/reshape", {"shape": [("ID", "__tc_shape_M"), ("ID", "__tc_shape_N")]})),
+        ("result", [("ID", "d0")]),
+    ])
 
     route_calls: list[dict[str, object]] = []
 
@@ -281,12 +276,11 @@ def test_execution_library_reuses_duplicate_symbol_shape_params_and_rejects_conf
 
     assert getattr(library_cls, "__tc_derivative_params__") == ("seed", "__tc_shape_N")
     assert getattr(library_cls, "__tc_derivative_shape_params__") == {"__tc_shape_N": "N"}
-    assert library_definition(library_cls)[
-        "/lib/autodiff-devco/duplicate_symbol_shape_execution/0.1.0"
-    ]["execute"]["/state/scalar/op/post"][0] == [
-        "d0",
-        {"$seed/reshape": {"shape": [{"$__tc_shape_N": []}, {"$__tc_shape_N": []}]}},
-    ]
+    execute = compile_ir(library_cls)[library_cls.class_id().path]["execute"]
+    name, reshape = execute.form[0]
+    assert (name, inspect_ir(reshape)) == (
+        "d0", ("POST", "$seed/reshape", {"shape": [("ID", "__tc_shape_N"), ("ID", "__tc_shape_N")]}),
+    )
 
     route_calls: list[dict[str, object]] = []
     dispatcher = DerivativeExecutionDispatcher(

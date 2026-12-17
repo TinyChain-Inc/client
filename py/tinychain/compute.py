@@ -3,16 +3,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Literal, Mapping, Optional
 
+from .collection.tensor import Tensor
 from .opref import OpRef, post as opref_post
-from .state.base import State
-from .state.value import Number
-from .state.value import Value
+from .state.value import Number, Value
 from .uri import URI
 
 
 DType = Literal["i64", "u64", "f32", "f64"]
 
-TENSOR_CLASS_URI = URI(State, "collection", "tensor")
 NUMBER_CLASS_URI = URI(Number)
 
 NUMERIC_OPS_CLASS_ROOT_URI = URI("class", "tinychain", "numeric", "0.1.0")
@@ -85,7 +83,7 @@ class TensorType:
 
     def to_json(self) -> dict:
         return {
-            "class": str(TENSOR_CLASS_URI),
+            "class": str(Tensor.__uri__),
             "params": {
                 "dtype": self.dtype,
                 "shape": list(self.shape),

@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import hashlib
 import json
 
 import pytest
 
 import tinychain as tc
-from tinychain.library import compile_ir, library_definition
+from tinychain.library import compile_ir
 from tinychain.autodiff import (
     ARTIFACT_ERROR_CATEGORIES,
     ArtifactError,
@@ -330,6 +331,8 @@ def test_artifact_digest_is_deterministic_sha256_and_distinct_from_source_graph_
     second_digest = compute_artifact_digest(_manifest(artifact_digest="ignored"), _program())
 
     assert first_digest == second_digest
+    canonical = canonical_artifact_json(artifact_digest_input(manifest, program))
+    assert first_digest == hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     assert len(first_digest) == 64
     assert all(character in "0123456789abcdef" for character in first_digest)
     assert first_digest != program.metadata.source_graph_id
@@ -603,7 +606,7 @@ def test_build_derivative_artifact_library_compile_ir_emits_static_get_value_rou
     }
 
 
-def test_build_derivative_artifact_library_library_definition_is_v1_style_payload() -> None:
+def test_build_derivative_artifact_library_compile_ir_is_v1_style_payload() -> None:
     program = _program()
     artifact_library = build_derivative_artifact_library(
         publisher="tester",
@@ -618,7 +621,7 @@ def test_build_derivative_artifact_library_library_definition_is_v1_style_payloa
         artifact_publisher="tester",
     )
 
-    result = library_definition(artifact_library)
+    result = compile_ir(artifact_library)
 
     assert list(result) == ["/lib/tester/example_derivative/1.2.3"]
     assert result["/lib/tester/example_derivative/1.2.3"] == {

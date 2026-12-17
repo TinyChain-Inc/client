@@ -1,44 +1,20 @@
-use pyo3::prelude::PyAnyMethods;
-
+mod authoring;
 mod kernel;
-mod state_handle_conversions;
 mod types;
-mod wire;
 
-pub(super) fn tc_error(err: tc_error::TCError) -> pyo3::PyErr {
-    let exception = pyo3::exceptions::PyRuntimeError::new_err(err.message().to_string());
-    pyo3::Python::attach(|py| {
-        let value = exception.value(py);
-        let _ = value.setattr("code", err.code().to_string());
-        if let Some(pressure) = err.pressure() {
-            let _ = value.setattr("reason", pressure.reason().to_string());
-            let _ = value.setattr("resource", pressure.resource());
-            let _ = value.setattr("retry_after_ms", pressure.retry_after_ms());
-            let _ = value.setattr("reliability", pressure.reliability().to_string());
-        }
-    });
-    exception
+pub(super) use crate::{native::wait, tc_error};
+
+fn body_too_large() -> tc_error::TCError {
+    use tc_error::{Pressure, PressureReason, TCError};
+
+    TCError::payload_too_large(
+        "native request body exceeds its bound",
+        Pressure::new("/host/resource/request/body", PressureReason::QuotaExceeded),
+    )
 }
 
 pub use kernel::register_python_api;
 
-fn runtime() -> std::io::Result<std::sync::Arc<tokio::runtime::Runtime>> {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_stack_size(16 * 1024 * 1024)
-        .enable_all()
-        .build()
-        .map(std::sync::Arc::new)
-}
-
-fn wait<F>(runtime: &tokio::runtime::Runtime, future: F) -> F::Output
-where
-    F: std::future::Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    runtime.spawn(async move {
-        let _ = send.send(future.await);
-    });
-    pyo3::Python::attach(|py| py.detach(move || receive.recv().expect("PyO3 runtime task")))
-}
+#[cfg(test)]
+#[path = "../../tests/unit/runtime.rs"]
+mod tests;

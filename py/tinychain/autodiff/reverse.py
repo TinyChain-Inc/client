@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass, field
 
 from ..serialize import serialize
@@ -151,7 +149,7 @@ class ReverseTraversal:
             gradients[value_id] = gradient_id
             ordered.append(gradient_id)
 
-        graph_id = source_graph_id if source_graph_id is not None else _graph_content_hash(graph)
+        graph_id = source_graph_id if source_graph_id is not None else graph.content_id()
         return DerivativeProgram(
             nodes=derivative_nodes,
             gradients=gradients,
@@ -249,25 +247,3 @@ class ReverseTraversal:
         node_id = f"dn{self._next_node_index}"
         self._next_node_index += 1
         return node_id
-
-
-def _graph_content_hash(graph: TensorGraph) -> str:
-    """Return a stable 16-hex-digit SHA-256 content hash of *graph*.
-
-    The canonical representation includes every node (sorted by node_id) and
-    the sorted graph inputs/outputs so that structurally identical graphs
-    produce the same hash across processes and runs.
-    """
-    canonical = [
-        [
-            node.node_id,
-            type(node.operator).__name__,
-            sorted(node.input_value_ids),
-            node.output_value_id,
-            node.output_typespec if node.output_typespec is not None else {},
-        ]
-        for node in sorted(graph.nodes, key=lambda n: n.node_id)
-    ] + [sorted(graph.inputs), sorted(graph.outputs)]
-    return hashlib.sha256(
-        json.dumps(canonical, sort_keys=True).encode("utf-8")
-    ).hexdigest()[:16]

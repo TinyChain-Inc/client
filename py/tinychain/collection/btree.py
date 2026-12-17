@@ -1,89 +1,79 @@
 from __future__ import annotations
 
-from ..state.collection import Collection
-from ..state.scalar import Bool, Number, Scalar, Tuple, autobox
+from types import GenericAlias
+
+from ..state.collection.base import Collection, _RowCollection
+from ..state.scalar import Bool, Scalar, Tuple, _element_type
+from ..state.value import _value_type
 from ..uri import URI
+from .schema import Column
 
 
-def _normalize_schema(schema: object) -> list[list[object]]:
-    if not isinstance(schema, list):
-        raise TypeError("BTree schema must be a list of column definitions")
+def _normalize_schema(schema: object) -> tuple[list[list[object]], object]:
+    if not isinstance(schema, list) or not schema:
+        raise TypeError("BTree schema must be a nonempty list of column definitions")
 
     normalized: list[list[object]] = []
     for column in schema:
         if not isinstance(column, (list, tuple)):
             raise TypeError("BTree schema columns must be tuple/list entries")
-        if len(column) not in (2, 3):
-            raise TypeError("BTree schema column entries must have 2 or 3 elements")
+        if len(column) != 2:
+            raise TypeError("BTree schema column entries must have 2 elements")
 
-        normalized.append(list(column))
+        normalized.append(Column(*column)._form())
 
-    return normalized
-
-
-def _normalize_rows(rows: object) -> list[object]:
-    if not isinstance(rows, list):
-        raise TypeError("BTree rows payload must be a list")
-    return list(rows)
+    # The host unwraps unary keys and yields composite keys as tuples.
+    item_type = _value_type(normalized[0][1]) if len(normalized) == 1 else Tuple
+    return normalized, item_type
 
 
-class BTree(Collection):
+class BTree(_RowCollection):
     """TinyChain BTree native type wrapper."""
 
     __uri__: URI = URI(Collection, "collection", "btree")
+    _iteration_type = property(_element_type)
 
     def __init__(
         self,
         form: object = None,
         rows: object = None,
     ):
-        if _looks_like_schema(form):
-            schema = _normalize_schema(form)
-            normalized_rows = _normalize_rows([] if rows is None else rows)
-
-            super().__init__({str(URI(BTree)): [schema, normalized_rows]})
+        if isinstance(form, list) or rows is not None:
+            schema, item_type = _normalize_schema(form)
+            self.__orig_class__ = GenericAlias(type(self), item_type)
+            if rows is not None and not isinstance(rows, list):
+                raise TypeError("BTree rows payload must be a list")
+            super().__init__((schema, [] if rows is None else rows))
             return
 
         super().__init__(form)
 
     @classmethod
-    def _normalize_payload(cls, payload: object) -> object:
-        if not isinstance(payload, list) or len(payload) != 2:
-            raise TypeError("BTree payload must be [schema, rows]")
-        return [_normalize_schema(payload[0]), _normalize_rows(payload[1])]
+    def copy_from(cls, schema: list, source: Collection) -> "BTree":
+        """Copy native collection rows into a fresh BTree with this schema."""
+        columns, item_type = _normalize_schema(schema)
+        return cls._post_ref(
+            str(URI(cls)), {"schema": columns, "source": source}, rtype=GenericAlias(cls, item_type)
+        )
+
+    def __iter__(self):
+        """Stream elements. Indexed results use collation order."""
+        return self._rows()
 
     def contains(self, row: object) -> Bool:
-        return self._get("contains", autobox(row), rtype=Bool)
-
-    def count(self, key: object = None) -> Number:
-        return self._get("count", autobox(key), rtype=Number)
-
-    def is_empty(self, key: object = None) -> Bool:
-        return self._get("is_empty", autobox(key), rtype=Bool)
+        return self._get("contains", row, rtype=Bool)
 
     def insert(self, row: object) -> Scalar:
-        return self._put(autobox(row), "insert", rtype=Scalar)
+        return self._put(row, rtype=Scalar)
 
     def delete(self, row: object) -> Scalar:
-        return self._delete(key=autobox(row), rtype=Scalar)
+        return self._delete(key=row, rtype=Scalar)
 
     def slice(
         self,
         start: object = None,
         end: object = None,
         *,
-        reverse: bool = False,
+        reverse: bool | Bool = False,
     ) -> "BTree":
-        key = {
-            "start": autobox(start),
-            "end": autobox(end),
-            "reverse": autobox(reverse),
-        }
-        return self._get("slice", key, rtype=BTree)
-
-
-def _looks_like_schema(form: object) -> bool:
-    if not isinstance(form, list) or len(form) == 0:
-        return False
-
-    return all(isinstance(column, (list, tuple)) for column in form)
+        return self._get(key={"start": start, "end": end, "reverse": reverse})

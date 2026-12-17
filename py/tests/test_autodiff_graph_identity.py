@@ -4,17 +4,15 @@ import os
 import subprocess
 import sys
 
-import pytest
-
 from tinychain.autodiff import (
     AddOperator,
     MatmulOperator,
+    SubOperator,
     TensorGraph,
     TensorNodeRecord,
     TransposeOperator,
     generate,
 )
-from tinychain.autodiff.reverse import _graph_content_hash
 
 
 PY_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -43,7 +41,7 @@ def _add_graph(out_typespec=None):
 def test_graph_content_hash_same_structure():
     graph1 = _add_graph()
     graph2 = _add_graph()
-    assert _graph_content_hash(graph1) == _graph_content_hash(graph2)
+    assert graph1.content_id() == graph2.content_id()
 
 
 def test_graph_content_hash_different_operator():
@@ -61,13 +59,13 @@ def test_graph_content_hash_different_operator():
         inputs=[("v0", None), ("v1", None)],
         outputs=["v2"],
     )
-    assert _graph_content_hash(add_graph) != _graph_content_hash(matmul_graph)
+    assert add_graph.content_id() != matmul_graph.content_id()
 
 
 def test_graph_content_hash_different_output_typespec():
     graph1 = _add_graph(_typespec([2, 2], "f32"))
     graph2 = _add_graph(_typespec([2, 2], "f64"))
-    assert _graph_content_hash(graph1) != _graph_content_hash(graph2)
+    assert graph1.content_id() != graph2.content_id()
 
 
 def test_graph_content_hash_different_input_value_ids():
@@ -85,7 +83,7 @@ def test_graph_content_hash_different_input_value_ids():
         inputs=[("v0", None), ("v2", None)],
         outputs=["v2"],
     )
-    assert _graph_content_hash(graph1) != _graph_content_hash(graph2)
+    assert graph1.content_id() != graph2.content_id()
 
 
 def test_graph_content_hash_different_inputs():
@@ -103,7 +101,7 @@ def test_graph_content_hash_different_inputs():
         inputs=[("v0", None), ("v1", None), ("v3", None)],
         outputs=["v2"],
     )
-    assert _graph_content_hash(graph1) != _graph_content_hash(graph2)
+    assert graph1.content_id() != graph2.content_id()
 
 
 def test_graph_content_hash_includes_graph_outputs():
@@ -113,7 +111,7 @@ def test_graph_content_hash_includes_graph_outputs():
         inputs=[("v0", None), ("v1", None)],
         outputs=["v2", "v3"],
     )
-    assert _graph_content_hash(graph1) != _graph_content_hash(graph2)
+    assert graph1.content_id() != graph2.content_id()
 
 
 def test_graph_content_hash_sorted_node_order():
@@ -143,7 +141,24 @@ def test_graph_content_hash_sorted_node_order():
         inputs=[("v0", None), ("v1", None)],
         outputs=["v3"],
     )
-    assert _graph_content_hash(graph1) == _graph_content_hash(graph2)
+    assert graph1.content_id() == graph2.content_id()
+
+
+def test_source_graph_id_distinguishes_operand_order_and_parameters():
+    def content_id(operands, params):
+        node = TensorNodeRecord(
+            node_id="n0",
+            operator=SubOperator(),
+            input_value_ids=operands,
+            output_value_id="z",
+            op_params=params,
+        )
+        return TensorGraph([node], [("x", None), ("y", None)], ["z"]).content_id()
+
+    first = content_id(["x", "y"], {"a": 1, "b": 2})
+    assert first == content_id(["x", "y"], {"b": 2, "a": 1})
+    assert first != content_id(["x", "y"], {"a": 1, "b": 3})
+    assert first != content_id(["y", "x"], {"a": 1, "b": 2})
 
 
 def test_generate_source_graph_id_is_stable_hash():
@@ -152,7 +167,7 @@ def test_generate_source_graph_id_is_stable_hash():
     program1 = generate(graph1, "v2", ["v0", "v1"], "seed")
     program2 = generate(graph2, "v2", ["v0", "v1"], "seed")
     assert program1.metadata.source_graph_id == program2.metadata.source_graph_id
-    assert program1.metadata.source_graph_id == _graph_content_hash(graph1)
+    assert program1.metadata.source_graph_id == graph1.content_id()
 
 
 def test_generate_source_graph_id_not_process_local():

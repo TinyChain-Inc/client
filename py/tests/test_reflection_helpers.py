@@ -57,12 +57,30 @@ def test_typespec_non_json_serializable_params_raises():
     assert exc_info.value.category == "invalid_type_spec"
 
 
+def test_typespec_validates_nested_params_and_rejects_cycles():
+    shared = {"size": [2, 3]}
+    params = {"inputs": (shared, shared)}
+    ts = TypeSpec(class_uri="/state/scalar", params=params)
+    assert ts.to_dict()["params"] == {"inputs": [shared, shared]}
+    assert TypeSpec.from_dict(ts.to_dict()) == ts
+
+    shared["cycle"] = params
+    with pytest.raises(ReflectionError) as exc_info:
+        TypeSpec(class_uri="/state/scalar", params=params)
+    assert exc_info.value.category == "invalid_type_spec"
+
+
 def test_typespec_defensive_copy_isolation():
-    caller_params: dict = {"dtype": "float32"}
+    caller_params = {"dtype": "float32", "layout": {"shape": [2, 3]}}
     ts = TypeSpec(class_uri="/state/collection/tensor", params=caller_params)
     caller_params["dtype"] = "int8"
-    caller_params["extra"] = "injected"
-    assert ts.params == {"dtype": "float32"}
+    caller_params["layout"]["shape"].append(object())
+    with pytest.raises(TypeError):
+        ts.params["layout"]["shape"] = []
+
+    exported = ts.to_dict()["params"]
+    exported["layout"]["shape"].append(4)
+    assert ts.to_dict()["params"] == {"dtype": "float32", "layout": {"shape": [2, 3]}}
 
 
 # --- TypedValueRef ---

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Mapping, Sequence
+from typing import TYPE_CHECKING, Mapping
 
-from .refs import IdRef, OpRef, TCRef
+from ..._lexical import requires
 
 if TYPE_CHECKING:
     from . import OpDef, Scalar
@@ -12,25 +12,16 @@ def infer_reduce_item_name(
     op: "OpDef | Scalar | object",
     value: "Scalar | object",
 ) -> str:
-    from . import form_of
-
     resolved_op = _resolve_reduce_opdef(op)
     if resolved_op is None:
         raise TypeError("reduce requires a concrete OpDef to infer item binding")
 
     state_keys = _reduce_state_keys(value)
     referenced_ids: set[str] = set()
-    resolved_op.requires(referenced_ids)
     subject_ids: set[str] = set()
-    for _, scalar in resolved_op.form:
-        _collect_subject_ids(form_of(scalar), subject_ids)
+    requires(resolved_op, referenced_ids, routed=subject_ids)
 
-    subject_candidates = sorted(
-        name
-        for name in subject_ids
-        if name in referenced_ids
-        and name not in state_keys
-    )
+    subject_candidates = sorted(subject_ids - state_keys)
     if len(subject_candidates) == 1:
         return subject_candidates[0]
     if len(subject_candidates) > 1:
@@ -50,28 +41,9 @@ def infer_reduce_item_name(
 
 
 def _reduce_state_keys(value: "Scalar | object") -> set[str]:
-    from . import Scalar, form_of
-    from ..value import Map as value_map
-    from ..value import Value
-    from ..value import form_of as value_form_of
+    from ..base import form_of
 
-    if isinstance(value, Scalar):
-        value_form = form_of(value)
-        if isinstance(value_form, Mapping):
-            return set(value_form.keys())
-        if isinstance(value_form, value_map):
-            map_form = value_form_of(value_form)
-            if isinstance(map_form, dict):
-                return set(map_form.keys())
-        return set()
-
-    if isinstance(value, Value):
-        if isinstance(value, value_map):
-            map_form = value_form_of(value)
-            if isinstance(map_form, dict):
-                return set(map_form.keys())
-        return set()
-
+    value = form_of(value)
     if isinstance(value, Mapping):
         keys: set[str] = set()
         for key in value.keys():
@@ -101,54 +73,3 @@ def _resolve_reduce_opdef(op: "OpDef | Scalar | object") -> "OpDef | None":
             return node
 
     return None
-
-
-def _record_subject_token(subject: str, subject_ids: set[str]) -> None:
-    if not subject.startswith("$"):
-        return
-
-    head, sep, _tail = subject[1:].partition("/")
-    if not head:
-        return
-
-    if sep:
-        subject_ids.add(head)
-
-
-def _collect_subject_ids(node: object, subject_ids: set[str]) -> None:
-    from . import OpDef, Scalar, form_of
-
-    if isinstance(node, OpRef):
-        _record_subject_token(node.subject, subject_ids)
-        _collect_subject_ids(node.args, subject_ids)
-        return
-
-    if isinstance(node, IdRef):
-        return
-
-    if isinstance(node, TCRef):
-        ref_form = form_of(node)
-        if ref_form is node:
-            return
-        _collect_subject_ids(ref_form, subject_ids)
-        return
-
-    if isinstance(node, Scalar):
-        _collect_subject_ids(form_of(node), subject_ids)
-        return
-
-    if isinstance(node, OpDef):
-        for _name, scalar in node.form:
-            _collect_subject_ids(form_of(scalar), subject_ids)
-        return
-
-    if isinstance(node, Mapping):
-        for key, value in node.items():
-            if isinstance(key, str):
-                _record_subject_token(key, subject_ids)
-            _collect_subject_ids(value, subject_ids)
-        return
-
-    if isinstance(node, Sequence) and not isinstance(node, (str, bytes, bytearray)):
-        for item in node:
-            _collect_subject_ids(item, subject_ids)

@@ -162,7 +162,7 @@ one `TensorGraphBuilder` declares every input, invokes the loss exactly once
 by keyword, and finalizes the resulting graph through the builder's typed
 `build(outputs=[...])` path -- never reimplemented here. `invalid_loss_output`
 is this module's own category for a loss that does not return a single
-`Tensor`; every other failure inside the traced call belongs to whichever
+traced Tensor or numeric reduction. Other failures belong to whichever
 collaborator raised it, unchanged.
 
 `differentiate_loss` is the stage after that: it mints the seed value id,
@@ -284,7 +284,6 @@ from .lowering import (
 )
 from .protocol import AutodiffError
 from .reverse import DerivativeProgram
-from ..state import Scalar
 from .training import (
     Optimizer,
     _required_optimizer_input_names,
@@ -517,7 +516,7 @@ class TracedLoss:
     in ``graph``, covering every declared name exactly once regardless of
     whether the loss body actually reads it -- so a consumer binds runtime
     values by name instead of scanning ``graph.inputs`` or inferring order.
-    ``loss_value_id`` is the value id of the single `Tensor` the loss
+    ``loss_value_id`` is the value id of the single traced result the loss
     returned, and is also ``graph.outputs``'s only element.
     """
 
@@ -544,13 +543,15 @@ def trace_loss(
     exception raised inside the loss body -- `AutodiffError` or not,
     interpreter control flow included -- propagates unchanged (see §13.2).
 
-    A return value that is not a single `Tensor` raises `invalid_loss_output`
-    naming the type actually returned. Otherwise the returned `Tensor` is
+    A loss must return one traced Tensor or numeric reduction. The result is
     built as the graph's sole selected output through the builder's typed
     `build(outputs=[...])` path, so typed finalization runs and rejects any
     reachable value with incomplete dtype/shape metadata under that path's
     own category -- never reimplemented here.
     """
+    from ..collection.tensor import Tensor
+    from ..state.scalar import Number
+
     with TensorGraphBuilder() as builder:
         input_tensors = {
             name: builder.input(name, **_typed_input_spec(inputs[name], label=name))
@@ -558,40 +559,18 @@ def trace_loss(
         }
         result = loss(**input_tensors)
 
-    # `Tensor` is a `Scalar` (see `collection/tensor/core.py`'s MRO), and every
-    # reduction -- `mean`, `max`, `min` -- is documented to return `Scalar`
-    # even under an active trace, so a fully reduced loss (the normal shape
-    # for a scalar loss) is legitimately a `Scalar`, never a `Tensor`.
-    # Checking the common base accepts both without accepting anything an
-    # ordinary Python collaborator could hand back by mistake: `None`, a
-    # tuple, a list, a plain number, and a bare `object()` are not `Scalar`.
-    if not isinstance(result, Scalar):
+    # A full reduction produces a number. Both results must belong to this trace.
+    if not isinstance(result, (Tensor, Number)):
         raise AutodiffError(
             "invalid_loss_output",
-            f"loss callable {loss!r} must return a single Tensor, got "
-            f"{type(result).__name__!r}",
+            f"loss {loss!r} must return one traced Tensor or number, got {type(result).__name__}",
         )
 
-    # `result` being a `Scalar` only proves its *type* is right -- it does not
-    # prove *this* trace produced it. Any Scalar subclass a caller has lying
-    # around (a Tensor traced by a different builder, a bare tc.String, a
-    # tc.Number) passes the check above unchanged. TensorGraphBuilder.value_id
-    # raises a bare ValueError for an object it never traced; that failure is
-    # not this stage's to leave uncategorized (NFR-129-004), and
-    # TensorGraphBuilder itself is off-limits to change, so it is caught here,
-    # at this stage's own call site, and reported as the second half of the
-    # same invalid_loss_output validation -- worded to be told apart from the
-    # wrong-type case above: this one names that the value was never traced
-    # by this trace, not that its type was wrong.
     try:
-        builder.value_id(result)
+        loss_value_id = builder.value_id(result)
     except ValueError as exc:
         raise AutodiffError(
-            "invalid_loss_output",
-            f"loss callable {loss!r} returned a {type(result).__name__!r} "
-            "scalar this trace never produced: the returned value must be "
-            "one this trace itself derived from the declared inputs, not an "
-            "untraced or foreign value",
+            "invalid_loss_output", f"loss {loss!r} returned a {type(result).__name__} outside this trace"
         ) from exc
 
     graph = builder.build(outputs=[result])
@@ -602,7 +581,7 @@ def trace_loss(
 
     return TracedLoss(
         graph=graph,
-        loss_value_id=builder.value_id(result),
+        loss_value_id=loss_value_id,
         input_value_ids=input_value_ids,
     )
 

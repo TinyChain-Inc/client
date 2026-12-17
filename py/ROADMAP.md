@@ -53,7 +53,8 @@ explicitly asks for advanced control.
   `tc.install(library, wasm=..., token=...)` are the only install shapes shown to
   application developers.
 - `tc.Host(..., token=...)` carries framework auth for install and route calls.
-- `tc.Host.url(library, route, **query)` builds canonical browser URLs.
+- `tc.Host.url(library, route)` builds a canonical route URL. Application
+  arguments travel in the request body.
 - Plain route method calls are the normal Python path. `tc.execute(...)` remains
   advanced plan execution, not the demo path.
 
@@ -72,11 +73,8 @@ Guardrails:
 
 ### Removed PyO3 top-level re-exports
 
-`Backend`, `KernelHandle`, `KernelRequest`, `Response`, `State`, `StateHandle`,
-and `LocalTensor` are no longer re-exported from the top-level `tinychain` namespace
-in source form. They are stubs that raise `ImportError` when `tinychain-local` is
-absent. Application code must not import or reference these names directly; use the
-public `tc.backend`, `tc.kernel`, and `tc.Host` APIs instead.
+Use the public `tc.backend`, `tc.kernel`, and `tc.Host` APIs to select an
+execution backend. Embedded requests use `KernelHandle.request`.
 
 ### Changed `tc.Tensor` identity
 

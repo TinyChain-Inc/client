@@ -1,6 +1,6 @@
-import tinychain as tc
 import pytest
 
+import tinychain as tc
 from tinychain.uri import validate_publisher, validate_resource_path, validate_version
 
 
@@ -23,6 +23,21 @@ def test_uri_state_builder():
 
     media = tc.URI("state", "media", "images", "cats")
     assert media.path == "/state/media/images/cats"
+
+
+def test_uri_construction_requires_a_concrete_class_link():
+    class ClassAccessor:
+        def __init__(self, reference):
+            self.reference = reference
+
+        def class_(self):
+            return self.reference
+
+    link = tc.Link("/state/scalar")
+    assert tc.URI(ClassAccessor(link), "reflect").path == "/state/scalar/reflect"
+
+    with pytest.raises(TypeError):
+        tc.URI(ClassAccessor(tc.state.id("class")))
 
 
 def test_uri_healthz_builder():
@@ -68,3 +83,16 @@ def test_application_identity_segments_match_the_rust_contract():
     for invalid in ("1.2", "01.2.3", "1.2.3-01"):
         with pytest.raises(ValueError):
             validate_version(invalid)
+
+
+def test_literal_segment_escaping_round_trips_once():
+    for name in ("λ", "名字", "literal%name", "%2f", "release+build"):
+        value = tc.URI("state", name)
+        assert tc.URI.parse(str(value)) == value
+        assert tc.URI(value, name).path.startswith(value.path + "/")
+        if "%" in name:
+            assert "%25" in value.path
+    with pytest.raises(ValueError):
+        tc.URI.parse("/state/%2f")
+    with pytest.raises(ValueError):
+        tc.URI.parse("/state/%2e%2e")

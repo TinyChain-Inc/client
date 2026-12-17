@@ -1,22 +1,44 @@
 from __future__ import annotations
 
-import pathlib
 import os
-import subprocess
+
 import pytest
 
 import tinychain as tc
 import tinychain.testing as tc_testing
 
-REPO_ROOT = tc_testing.repo_root()
+
+def inspect_ir(value: object) -> object:
+    """Compare typed authoring trees by their semantic fields."""
+    if isinstance(value, tc.state.OpRef):
+        return (value.method, value.subject, inspect_ir(value._argument_form()))
+    if isinstance(value, tc.state.IdRef):
+        return ("ID", value.name)
+    if isinstance(value, tc.state.OpDef):
+        return (value.method, value._parameters(), [(name, inspect_ir(item)) for name, item in value.form])
+    if isinstance(value, tc.state.After):
+        return ("After", inspect_ir(value.when), inspect_ir(value.then))
+    if isinstance(value, tc.state.Cond):
+        return ("Cond", inspect_ir(value.cond), inspect_ir(value.then), inspect_ir(value.or_else))
+    if isinstance(value, tc.state.While):
+        return ("While", inspect_ir(value.cond), inspect_ir(value.op), inspect_ir(value.state))
+    if isinstance(value, tc.state.ForEach):
+        return ("ForEach", inspect_ir(value.items), inspect_ir(value.op), value.item_name)
+    if isinstance(value, tc.state.State):
+        return inspect_ir(tc.state.form_of(value))
+    if isinstance(value, dict):
+        return {key: inspect_ir(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [inspect_ir(item) for item in value]
+    return value
 
 
 def require_cargo() -> None:
     if not tc_testing.cargo_available():
-        pytest.skip("`cargo` not found")
+        pytest.fail("`cargo` not found; install Rust tooling to run these tests")
 
 
-def require_tinychain_local(*, require_library_definition: bool = False):
+def require_tinychain_local():
     import tinychain._local as tc_local
 
     try:
@@ -24,9 +46,6 @@ def require_tinychain_local(*, require_library_definition: bool = False):
         _ = handle.local
     except (AttributeError, RuntimeError, TypeError) as err:
         pytest.fail(f"tinychain-local kernel runtime is unavailable: {err}")
-
-    if require_library_definition and not hasattr(handle, "dispatch"):
-        pytest.fail("tinychain-local does not support canonical request dispatch")
 
     return tc_local, handle
 
@@ -39,68 +58,7 @@ def require_local_tensor_backend() -> tuple[object, object]:
     )
 
 
-def wasm_example_artifact(example_name: str) -> pathlib.Path:
-    return (
-        REPO_ROOT
-        / "target"
-        / "wasm32-unknown-unknown"
-        / "release"
-        / "examples"
-        / f"{example_name}.wasm"
-    )
-
-
-def ensure_wasm_example_built(example_name: str) -> pathlib.Path:
-    artifact = wasm_example_artifact(example_name)
-    if artifact.exists():
-        return artifact
-
-    auto_build = os.environ.get("TC_AUTO_BUILD_WASM", "0") == "1"
-    if not auto_build:
-        pytest.fail(
-            f"{artifact.name} not found. Build it first with "
-            f"`cargo build --manifest-path tc-wasm/Cargo.toml --example {example_name} "
-            "--target wasm32-unknown-unknown --release` "
-            "(set TC_AUTO_BUILD_WASM=1 to let the test run that command automatically)."
-        )
-
-    require_cargo()
-    cargo = tc_testing.cargo_command()
-    assert cargo is not None
-    try:
-        subprocess.run(
-            [
-                cargo,
-                "build",
-                "--manifest-path",
-                str(REPO_ROOT / "tc-wasm" / "Cargo.toml"),
-                "--example",
-                example_name,
-                "--target",
-                "wasm32-unknown-unknown",
-                "--release",
-            ],
-            cwd=REPO_ROOT,
-            check=True,
-        )
-    except subprocess.CalledProcessError as err:
-        pytest.fail(
-            f"failed to build tc-wasm example {example_name}. Resolve the error below:\n{err}"
-        )
-
-    if not artifact.exists():
-        pytest.fail(
-            f"tc-wasm build reported success but {artifact.name} is missing; "
-            "ensure the wasm target is installed and the build directory is writable."
-        )
-
-    return artifact
-
-
 def install_token(*lib_paths: str) -> tc.auth.SignedBearerToken:
     host = os.environ.get("TC_TOKEN_HOST", "http://127.0.0.1:8702")
     actor_id = os.environ.get("TC_ACTOR_ID", "example-admin")
-    try:
-        return tc.auth.mint_rjwt_token(host=host, actor_id=actor_id, libs=lib_paths)
-    except RuntimeError as err:
-        pytest.skip(str(err))
+    return tc.auth.mint_rjwt_token(host=host, actor_id=actor_id, libs=lib_paths)

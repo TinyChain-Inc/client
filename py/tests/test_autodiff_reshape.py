@@ -15,7 +15,9 @@ from tinychain.autodiff import (
     generate,
 )
 from tinychain.autodiff.vjp import default_vjp_registry
+
 from tests.autodiff_execution import NumpyAutodiffDispatcher
+from .support import inspect_ir
 
 
 def _typespec(shape, dtype="f32"):
@@ -92,12 +94,11 @@ def test_compile_derivative_program_maps_reshape_route():
 
     compiled = compile_derivative_program(_program(nodes, ["reshaped"]))
 
-    assert compiled.opdef.to_json() == {
-        "/state/scalar/op/post": [
-            ["reshaped", {"$seed/reshape": {"shape": [2, 3]}}],
-            ["result", [{"$reshaped": []}]],
-        ]
-    }
+    assert inspect_ir(compiled.opdef) == (
+        'POST',
+        (),
+        [('reshaped', ('POST', '$seed/reshape', {'shape': [2, 3]})), ('result', [('ID', 'reshaped')])],
+    )
 
 
 def test_reshape_vjp_rejects_malformed_input_count():

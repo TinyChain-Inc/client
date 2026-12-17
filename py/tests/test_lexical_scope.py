@@ -5,11 +5,14 @@ import gc
 import weakref
 
 import pytest
+
 import tinychain as tc
+
+from .support import inspect_ir
 
 
 def _scalar(value: object) -> tc.state.Scalar:
-    return tc.state.Scalar.from_json(value)
+    return tc.state.autobox(value)
 
 
 def test_context_is_single_assignment_and_auto_binding_is_idempotent() -> None:
@@ -71,6 +74,20 @@ def test_nested_context_captures_but_cannot_shadow() -> None:
             assert inner.captured is outer.captured
             with pytest.raises(ValueError, match="visible binding"):
                 inner.bind("captured", 2)
+
+
+def test_nested_auto_bindings_do_not_collide_with_later_enclosing_bindings() -> None:
+    with tc.scoped_context() as outer:
+        first = outer.bind_auto(1)
+        with tc.scoped_context() as inner:
+            nested = inner.bind_auto(2)
+        last = outer.bind_auto(3)
+
+    names = {tc.state.form_of(value).name for value in (first, nested, last)}
+    assert len(names) == 3
+
+    callback = tc.state.PostOpDef([*inner.form(), ("nested_result", nested)])
+    tc.state.PostOpDef([*outer.form(), ("result", callback)]).validate()
 
 
 def test_scope_restores_after_exception_and_cancellation() -> None:
@@ -142,11 +159,6 @@ def test_requires_reports_only_unbound_lexical_inputs() -> None:
     assert required == {"input"}
 
 
-def test_context_is_owned_by_the_top_level_authoring_api() -> None:
-    assert not hasattr(tc.state, "Context")
-    assert not hasattr(tc.state, "scoped_context")
-
-
 def test_route_compilation_rejects_undefined_lexical_inputs() -> None:
     class Invalid(tc.Library):
         publisher = "example-devco"
@@ -173,8 +185,7 @@ def test_route_mapping_keys_do_not_enter_lexical_scope() -> None:
 
     definition = tc.library.compile_ir(Valid)
     route = definition[Valid.class_id().path]["route"]
-    form = next(iter(route.values()))
-    assert form == [["result", {"supplied": 1}]]
+    assert inspect_ir(route) == ("POST", (), [("result", {"supplied": 1})])
 
 
 def test_symbolic_reducer_requires_an_explicit_item_name() -> None:
@@ -188,5 +199,5 @@ def test_symbolic_reducer_requires_an_explicit_item_name() -> None:
 
         reduced = items.reduce(op=reducer, value={}, item_name="item")
 
-    (_subject, params), = reduced.to_json().items()
+    _, _, params = inspect_ir(reduced)
     assert params["item_name"] == "item"
