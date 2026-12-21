@@ -12,7 +12,7 @@ TinyChain runtime workspace as the `client/` Git submodule.
 - `web/` – web integration layer (Express + SSR/hydration examples).
 - `rust/` – Rust-side client tooling, including the PyO3 local backend (`tinychain-local`).
 
-See [`CONTRIBUTING.md`](/home/haydn/Documents/tcv2/client/CONTRIBUTING.md) for
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for
 client contribution guidelines and legal terms.
 
 ## Version alignment
