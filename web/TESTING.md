@@ -28,6 +28,9 @@ npm run test:unit
 npm run test:integration
 ```
 
+The unit tests for the server bundle and the SSR shell test import the built
+output, so run `npm run build` first. They fail if the build is missing.
+
 Default test command (build + unit + integration):
 
 ```bash
@@ -68,8 +71,13 @@ process/port orchestration scripts.
 
 - Unit:
   - `tests/safe_serialize.unit.test.mjs`
+  - `tests/ssr_xss_baseline.unit.test.mjs` (hostile title and initial-state
+    inputs through the built `renderDocument`, each also checked against an
+    unescaped copy of the template; plus the mock host's `healthzPayload`
+    option)
 - Integration:
-  - `tests/ssr_shell.test.mjs`
+  - `tests/ssr_shell.test.mjs` (renders the built `renderDocument`; no fixture
+    fallback; `TC_WEB_TEST_SSR_HTML` can point it at an HTML file)
   - `tests/tinychain_client.integration.test.mjs`
 - Browser functional:
   - `tests/browser/smoke.spec.mjs`
