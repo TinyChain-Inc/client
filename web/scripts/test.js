@@ -60,6 +60,7 @@ async function assertOutputs(label, hasSources, outputDir) {
 
 async function runUnitAndIntegrationTests() {
   await runNodeTest("tests/safe_serialize.unit.test.mjs");
+  await runNodeTest("tests/ssr_xss_baseline.unit.test.mjs");
   await runNodeTest("tests/ssr_shell.test.mjs");
   await runNodeTest("tests/tinychain_client.integration.test.mjs");
 }
