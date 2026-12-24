@@ -8,8 +8,15 @@ function createCorsHeaders() {
   };
 }
 
+const DEFAULT_HEALTHZ_PAYLOAD = Object.freeze({
+  ok: true,
+  service: "mock-tinychain"
+});
+
+// `healthzPayload` replaces the JSON body of GET /healthz, so tests can make the
+// mock host return hostile or unusual values. The default is unchanged.
 export function createMockTinyChainServer(options = {}) {
-  const { cors = false } = options;
+  const { cors = false, healthzPayload = DEFAULT_HEALTHZ_PAYLOAD } = options;
 
   return http.createServer((req, res) => {
     const corsHeaders = cors ? createCorsHeaders() : {};
@@ -21,10 +28,7 @@ export function createMockTinyChainServer(options = {}) {
     }
 
     if (req.url === "/healthz" && req.method === "GET") {
-      const payload = JSON.stringify({
-        ok: true,
-        service: "mock-tinychain"
-      });
+      const payload = JSON.stringify(healthzPayload);
 
       res.writeHead(200, {
         ...corsHeaders,

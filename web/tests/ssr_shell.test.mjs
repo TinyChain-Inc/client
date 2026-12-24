@@ -2,15 +2,13 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { load } from "cheerio";
 
 const testFile = fileURLToPath(import.meta.url);
 const testsDir = path.dirname(testFile);
 const webRoot = path.resolve(testsDir, "..");
-const fixturePath = path.join(testsDir, "fixtures", "ssr-shell.fixture.html");
-const serverDistRoot = path.join(webRoot, "dist", "server");
-const defaultBuildHtmlPath = path.join(serverDistRoot, "ssr-shell.html");
+const testExportsPath = path.join(webRoot, "dist", "server", "testExports.js");
 
 const rootId = process.env.TC_WEB_TEST_ROOT_ID ?? "app";
 const stateScriptId =
@@ -27,38 +25,45 @@ const forbiddenInitialStateKeys = new Set([
   "private_key",
 ]);
 
-function resolveHtmlPath() {
+// The document under test is the live output of `renderDocument` from the built
+// server bundle. `TC_WEB_TEST_SSR_HTML` points the same checks at an HTML file
+// instead. There is no fallback: a missing build is a test failure.
+async function renderLiveHtml() {
+  assert.ok(
+    fs.existsSync(testExportsPath),
+    `missing ${testExportsPath}; run "npm run build" before this test`
+  );
+
+  const { renderDocument } = await import(pathToFileURL(testExportsPath).href);
+
+  return renderDocument({
+    appHtml: "<main><h1>TinyChain Web Example</h1></main>",
+    appStyleHtml: "",
+    initialState: {
+      tinychain: {
+        endpoint: "http://127.0.0.1:8702",
+        publisher: "example-devco",
+        service: "hello-web",
+        version: "0.17.0",
+      },
+      view: {
+        title: "TinyChain Web Example",
+        message: "Hello from SSR",
+      },
+    },
+    title: "TinyChain Web Example",
+  });
+}
+
+async function readSsrHtml() {
   const overridePath = process.env.TC_WEB_TEST_SSR_HTML;
 
   if (overridePath) {
-    return path.resolve(overridePath);
+    const htmlPath = path.resolve(overridePath);
+    return { htmlPath, html: fs.readFileSync(htmlPath, "utf8") };
   }
 
-  if (fs.existsSync(defaultBuildHtmlPath)) {
-    return defaultBuildHtmlPath;
-  }
-
-  if (fs.existsSync(serverDistRoot)) {
-    const htmlCandidates = fs
-      .readdirSync(serverDistRoot, { withFileTypes: true })
-      .filter((entry) => entry.isFile() && path.extname(entry.name) === ".html")
-      .map((entry) => path.join(serverDistRoot, entry.name))
-      .sort();
-
-    if (htmlCandidates.length > 0) {
-      return htmlCandidates[0];
-    }
-  }
-
-  return fixturePath;
-}
-
-function readSsrHtml() {
-  const htmlPath = resolveHtmlPath();
-  return {
-    htmlPath,
-    html: fs.readFileSync(htmlPath, "utf8"),
-  };
+  return { htmlPath: "live renderDocument output", html: await renderLiveHtml() };
 }
 
 function parseHtml(html) {
@@ -128,8 +133,8 @@ function assertNoForbiddenKeys(value, breadcrumbs = []) {
   }
 }
 
-test("SSR shell contains a document root and app mount node", () => {
-  const { html, htmlPath } = readSsrHtml();
+test("SSR shell contains a document root and app mount node", async () => {
+  const { html, htmlPath } = await readSsrHtml();
   const $ = parseHtml(html);
 
   assert.ok(hasHtmlDoctype($), `expected <!doctype html> in ${htmlPath}`);
@@ -143,8 +148,8 @@ test("SSR shell contains a document root and app mount node", () => {
   );
 });
 
-test("SSR shell initial-state injection uses expected browser-safe shape", () => {
-  const { html } = readSsrHtml();
+test("SSR shell initial-state injection uses expected browser-safe shape", async () => {
+  const { html } = await readSsrHtml();
   const initialState = extractInitialState(html);
 
   assert.equal(typeof initialState, "object");
