@@ -6,7 +6,7 @@ export const spacing = {
   4: 24,
   5: 32,
   6: 48,
-  /** Vertical padding of a page section on the live site. */
+  /** Vertical padding of a page section. */
   7: 80,
 } as const;
 

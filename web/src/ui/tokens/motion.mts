@@ -1,6 +1,5 @@
 /**
- * Motion tokens. Durations are in ms; the live site uses 400ms for links, 500ms
- * for the dropdown and 600ms for the menu icon.
+ * Motion tokens. Durations are in ms.
  */
 export const motion = {
   duration: {

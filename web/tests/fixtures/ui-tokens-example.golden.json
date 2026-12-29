@@ -1,0 +1,192 @@
+{
+  "themes": {
+    "light": {
+      "name": "light",
+      "colorScheme": "light",
+      "color": {
+        "background": {
+          "page": "#ffffff",
+          "raised": "#f7f7f7",
+          "sunken": "#e6e6e6",
+          "inverse": "#2b2b2b"
+        },
+        "text": {
+          "primary": "#000000",
+          "secondary": "#2a3439",
+          "muted": "#6a6b6d",
+          "inverse": "#ffffff",
+          "link": "#a72145",
+          "linkHover": "#2e2459"
+        },
+        "border": {
+          "subtle": "#e6e6e6",
+          "strong": "#6a6b6d"
+        },
+        "action": {
+          "background": "#007572",
+          "text": "#ffffff",
+          "hover": "#006663",
+          "pressed": "#005855"
+        },
+        "accent": {
+          "strong": {
+            "background": "#a72145",
+            "text": "#ffffff"
+          },
+          "highlight": {
+            "background": "#ffc832",
+            "text": "#000000"
+          },
+          "deep": {
+            "background": "#2e2459",
+            "text": "#ffffff"
+          }
+        }
+      },
+      "focusRing": {
+        "color": "#00928e",
+        "width": 2,
+        "offset": 2,
+        "style": "solid"
+      }
+    },
+    "dark": {
+      "name": "dark",
+      "colorScheme": "dark",
+      "color": {
+        "background": {
+          "page": "#2b2b2b",
+          "raised": "#2a3439",
+          "sunken": "#000000",
+          "inverse": "#f7f7f7"
+        },
+        "text": {
+          "primary": "#ffffff",
+          "secondary": "#e6e6e6",
+          "muted": "#b4b5b6",
+          "inverse": "#000000",
+          "link": "#ffc832",
+          "linkHover": "#ffffff"
+        },
+        "border": {
+          "subtle": "#6a6b6d",
+          "strong": "#e6e6e6"
+        },
+        "action": {
+          "background": "#007572",
+          "text": "#ffffff",
+          "hover": "#006663",
+          "pressed": "#005855"
+        },
+        "accent": {
+          "strong": {
+            "background": "#a72145",
+            "text": "#ffffff"
+          },
+          "highlight": {
+            "background": "#ffc832",
+            "text": "#000000"
+          },
+          "deep": {
+            "background": "#2e2459",
+            "text": "#ffffff"
+          }
+        }
+      },
+      "focusRing": {
+        "color": "#00928e",
+        "width": 2,
+        "offset": 2,
+        "style": "solid"
+      }
+    },
+    "high-contrast": {
+      "name": "high-contrast",
+      "colorScheme": "dark",
+      "color": {
+        "background": {
+          "page": "#000000",
+          "raised": "#000000",
+          "sunken": "#000000",
+          "inverse": "#ffffff"
+        },
+        "text": {
+          "primary": "#ffffff",
+          "secondary": "#ffffff",
+          "muted": "#e6e6e6",
+          "inverse": "#000000",
+          "link": "#ffc832",
+          "linkHover": "#ffffff"
+        },
+        "border": {
+          "subtle": "#ffffff",
+          "strong": "#ffffff"
+        },
+        "action": {
+          "background": "#ffc832",
+          "text": "#000000",
+          "hover": "#ffffff",
+          "pressed": "#e6e6e6"
+        },
+        "accent": {
+          "strong": {
+            "background": "#a72145",
+            "text": "#ffffff"
+          },
+          "highlight": {
+            "background": "#ffc832",
+            "text": "#000000"
+          },
+          "deep": {
+            "background": "#2e2459",
+            "text": "#ffffff"
+          }
+        }
+      },
+      "focusRing": {
+        "color": "#00928e",
+        "width": 3,
+        "offset": 2,
+        "style": "solid"
+      }
+    }
+  },
+  "textStyle": {
+    "display": {
+      "fontFamily": "\"Alfa Slab One\", serif",
+      "fontSize": 48,
+      "fontWeight": "400",
+      "lineHeight": 1.2
+    },
+    "heading": {
+      "fontFamily": "\"Fira Sans\", sans-serif",
+      "fontSize": 36,
+      "fontWeight": "800",
+      "lineHeight": 1.2
+    },
+    "subheading": {
+      "fontFamily": "\"Fira Sans\", sans-serif",
+      "fontSize": 24,
+      "fontWeight": "600",
+      "lineHeight": 1.2
+    },
+    "bodyLarge": {
+      "fontFamily": "\"Fira Sans\", sans-serif",
+      "fontSize": 20,
+      "fontWeight": "400",
+      "lineHeight": 1.7
+    },
+    "body": {
+      "fontFamily": "\"Fira Sans\", sans-serif",
+      "fontSize": 16,
+      "fontWeight": "400",
+      "lineHeight": 1.6
+    },
+    "label": {
+      "fontFamily": "\"Fira Sans\", sans-serif",
+      "fontSize": 14,
+      "fontWeight": "500",
+      "lineHeight": 1.6
+    }
+  }
+}

@@ -1,4 +1,4 @@
-/** Minimum viewport widths in px (Bootstrap grid breakpoints, as on the live site). */
+/** Minimum viewport widths in px (Bootstrap grid breakpoints). */
 export const breakpoints = {
   xs: 0,
   sm: 576,

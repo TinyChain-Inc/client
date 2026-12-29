@@ -1,4 +1,4 @@
-/** Corner radii in px, taken from the live site (FAQ box, product card, pill). */
+/** Corner radii in px. */
 export const radius = {
   none: 0,
   sm: 5,
@@ -6,7 +6,7 @@ export const radius = {
   pill: 9999,
 } as const;
 
-/** Elevation as a CSS box-shadow; the live site has one (the dropdown). */
+/** Elevation as a CSS box-shadow. */
 export const elevation = {
   none: "none",
   raised: "0 0 10px 3px rgba(0, 0, 0, 0.08)",

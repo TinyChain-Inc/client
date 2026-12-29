@@ -1,12 +1,9 @@
-import { brand, derived, neutral } from "./color.mts";
-
 /**
- * Semantic colour themes.
+ * Semantic colour themes: the types and helpers. `createThemes` in `brand.mts`
+ * builds the themes from a `Brand`.
  *
  * Components read roles from a `Theme` (for example `theme.color.text.primary`),
- * never raw palette values. The `light` theme follows the live tinychain.net
- * brand. The `dark` and `high-contrast` themes are PROPOSALS derived from that
- * brand and need design review before they ship.
+ * never raw palette values.
  */
 
 export type ThemeName = "light" | "dark" | "high-contrast";
@@ -51,7 +48,7 @@ export interface Theme {
       readonly subtle: string;
       readonly strong: string;
     };
-    /** Primary call-to-action (the teal button). */
+    /** Primary call-to-action. */
     readonly action: SurfaceRole & {
       readonly hover: string;
       readonly pressed: string;
@@ -64,134 +61,6 @@ export interface Theme {
   };
   readonly focusRing: FocusRing;
 }
-
-/**
- * Live site brand. `brand.teal` stays the brand colour (focus ring, accents), but
- * filled actions use the PROPOSED darker `derived.tealAction`, because white text
- * on `brand.teal` is only 3.82:1.
- */
-export const light = {
-  name: "light",
-  colorScheme: "light",
-  color: {
-    background: {
-      page: neutral.white,
-      raised: neutral.grey050,
-      sunken: neutral.grey100,
-      inverse: neutral.grey900,
-    },
-    text: {
-      primary: neutral.black,
-      secondary: neutral.slate,
-      muted: neutral.grey600,
-      inverse: neutral.white,
-      link: brand.maroon,
-      linkHover: brand.indigo,
-    },
-    border: {
-      subtle: neutral.grey100,
-      strong: neutral.grey600,
-    },
-    action: {
-      background: derived.tealAction,
-      text: neutral.white,
-      hover: derived.tealActionHover,
-      pressed: derived.tealActionPressed,
-    },
-    accent: {
-      strong: { background: brand.maroon, text: neutral.white },
-      highlight: { background: brand.yellow, text: neutral.black },
-      deep: { background: brand.indigo, text: neutral.white },
-    },
-  },
-  focusRing: { color: brand.teal, width: 2, offset: 2, style: "solid" },
-} as const satisfies Theme;
-
-/** PROPOSAL: dark theme built from the live site's dark section colours. */
-export const dark = {
-  name: "dark",
-  colorScheme: "dark",
-  color: {
-    background: {
-      page: neutral.grey900,
-      raised: neutral.slate,
-      sunken: neutral.black,
-      inverse: neutral.grey050,
-    },
-    text: {
-      primary: neutral.white,
-      secondary: neutral.grey100,
-      muted: derived.grey400,
-      inverse: neutral.black,
-      link: brand.yellow,
-      linkHover: neutral.white,
-    },
-    border: {
-      subtle: neutral.grey600,
-      strong: neutral.grey100,
-    },
-    action: {
-      background: derived.tealAction,
-      text: neutral.white,
-      hover: derived.tealActionHover,
-      pressed: derived.tealActionPressed,
-    },
-    accent: {
-      strong: { background: brand.maroon, text: neutral.white },
-      highlight: { background: brand.yellow, text: neutral.black },
-      deep: { background: brand.indigo, text: neutral.white },
-    },
-  },
-  focusRing: { color: brand.teal, width: 2, offset: 2, style: "solid" },
-} as const satisfies Theme;
-
-/**
- * PROPOSAL: high-contrast theme. Pure black and white surfaces, strong white
- * borders instead of tonal separation, and a thicker focus ring. The primary
- * action uses brand yellow with black text for the highest contrast.
- */
-export const highContrast = {
-  name: "high-contrast",
-  colorScheme: "dark",
-  color: {
-    background: {
-      page: neutral.black,
-      raised: neutral.black,
-      sunken: neutral.black,
-      inverse: neutral.white,
-    },
-    text: {
-      primary: neutral.white,
-      secondary: neutral.white,
-      muted: neutral.grey100,
-      inverse: neutral.black,
-      link: brand.yellow,
-      linkHover: neutral.white,
-    },
-    border: {
-      subtle: neutral.white,
-      strong: neutral.white,
-    },
-    action: {
-      background: brand.yellow,
-      text: neutral.black,
-      hover: neutral.white,
-      pressed: neutral.grey100,
-    },
-    accent: {
-      strong: { background: brand.maroon, text: neutral.white },
-      highlight: { background: brand.yellow, text: neutral.black },
-      deep: { background: brand.indigo, text: neutral.white },
-    },
-  },
-  focusRing: { color: brand.teal, width: 3, offset: 2, style: "solid" },
-} as const satisfies Theme;
-
-export const themes = {
-  light,
-  dark,
-  "high-contrast": highContrast,
-} as const satisfies Record<ThemeName, Theme>;
 
 /** Outline style props for a visible focus ring, for `:focus-visible` styling. */
 export interface FocusRingStyle {
