@@ -20,7 +20,11 @@
     "src/shared/**/*.ts",
     "src/shared/**/*.tsx",
     "src/shared/**/*.cts",
-    "src/shared/**/*.mts"
+    "src/shared/**/*.mts",
+    "src/ui/**/*.ts",
+    "src/ui/**/*.tsx",
+    "src/ui/**/*.cts",
+    "src/ui/**/*.mts"
   ],
   "exclude": [
     "dist",
