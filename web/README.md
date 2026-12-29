@@ -117,17 +117,19 @@ Run with plain Node tooling:
 
 ```bash
 cd client/web
+npm run build
 npm run test:unit
 npm run test:integration
 ```
 
 Test behavior:
 
-- If present, tests read built SSR HTML from:
-  `client/web/dist/server/ssr-shell.html` (or the first `.html` under
-  `client/web/dist/server`).
-- Otherwise tests use a fixture shell under `client/web/tests/fixtures/`.
-- No source imports are required; tests validate rendered artifact shape only.
+- The SSR shell test renders the live `renderDocument` from the built server
+  bundle (`client/web/dist/server/testExports.js`). Run `npm run build` first;
+  the test fails if the build is missing. There is no fixture fallback.
+- Tests import `renderDocument` from the build output, not from source files.
+- `tests/ssr_xss_baseline.unit.test.mjs` renders hostile titles and state through
+  the same function and checks they stay data (see `TESTING.md`).
 - Integration coverage validates that both server and browser runtime adapters
   can call TinyChain (`GET /healthz`) through `@tinychain/js`.
 

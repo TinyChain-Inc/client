@@ -1,1 +1,5 @@
-export { escapeHtml, serializeForInlineScript } from "../../../../src/server/testExports.mts";
+export {
+  escapeHtml,
+  renderDocument,
+  serializeForInlineScript,
+} from "../../../../src/server/testExports.mts";
