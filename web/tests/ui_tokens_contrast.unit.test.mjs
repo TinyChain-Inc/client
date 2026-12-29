@@ -28,6 +28,10 @@ const exampleEntry = path.resolve(
   "ui",
   "brand.mts"
 );
+// Golden values for the example brand: its themes and text styles as recorded in
+// the fixture. They started as the output of the first tokens commit and were
+// then corrected on purpose (link colours and display font, to match the live
+// homepage). Change the fixture only together with the example brand.
 const goldenPath = path.join(testsDir, "fixtures", "ui-tokens-example.golden.json");
 
 async function bundle(entry) {
@@ -220,7 +224,7 @@ test("example brand: filled actions use white text on a darker teal, not on the 
   }
 });
 
-test("example brand: themes and text styles match the values recorded before the rework", async () => {
+test("example brand: themes and text styles match the recorded golden values", async () => {
   const { tokens, brands } = await loadBrands();
   const golden = JSON.parse(await readFile(goldenPath, "utf8"));
   const themes = tokens.createThemes(brands.example);
