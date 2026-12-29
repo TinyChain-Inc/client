@@ -78,6 +78,9 @@ process/port orchestration scripts.
 - Integration:
   - `tests/ssr_shell.test.mjs` (renders the built `renderDocument`; no fixture
     fallback; `TC_WEB_TEST_SSR_HTML` can point it at an HTML file)
+  - `tests/ssr_public_state.test.mjs` (`createServer` against the mock host:
+    which fields reach the page state, the public endpoint, host values cannot
+    replace server config; needs `npm run build`)
   - `tests/tinychain_client.integration.test.mjs`
 - Browser functional:
   - `tests/browser/smoke.spec.mjs`
