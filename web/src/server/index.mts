@@ -93,7 +93,15 @@ export function createServer() {
           publisher: config.publisher,
           service: config.service,
           version: config.version,
-          ...serverData,
+          // Only the fields the page renders. The host's /healthz body is not
+          // trusted to decide what reaches the page or what overrides config.
+          source: serverData.source,
+          packageName: serverData.packageName,
+          runtime: serverData.runtime,
+          scope: serverData.scope,
+          requestCount: serverData.requestCount,
+          fetchedAt: serverData.fetchedAt,
+          message: serverData.message,
         },
         view: {
           title: "TinyChain + React Native Web",
