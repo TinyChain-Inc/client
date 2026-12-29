@@ -50,7 +50,7 @@ npm run test:all
 ```
 
 GitHub CI runs the same full suite in
-[`client-web.yml`](/home/haydn/Documents/tcv2/.github/workflows/client-web.yml).
+[`web.yml`](../.github/workflows/web.yml).
 
 ## Browser test prerequisites
 
