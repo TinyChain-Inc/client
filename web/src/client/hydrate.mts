@@ -1,8 +1,7 @@
-import React from "react";
-import { hydrateRoot } from "react-dom/client";
+import { AppRegistry } from "react-native-web";
 
 import { App } from "../shared/App.mts";
-import { APP_ROOT_ID, WINDOW_STATE_KEY } from "../shared/constants.mts";
+import { APP_NAME, APP_ROOT_ID, WINDOW_STATE_KEY } from "../shared/constants.mts";
 import { createTinyChainClientAdapter } from "../shared/tinychain/adapter.mts";
 
 function readInitialState() {
@@ -37,13 +36,17 @@ export async function hydrateTinyChainWebDemo() {
     endpoint: initialState.tinychain?.endpoint,
   });
 
-  hydrateRoot(
-    root,
-    React.createElement(App, {
+  // The server renders through AppRegistry, which wraps `App` in React Native
+  // Web's AppContainer. Hydrate through the same registry so both trees match.
+  AppRegistry.registerComponent(APP_NAME, () => App);
+  AppRegistry.runApplication(APP_NAME, {
+    initialProps: {
       initialData: initialState.tinychain,
       tinychainClient,
-    })
-  );
+    },
+    rootTag: root,
+    hydrate: true,
+  });
 }
 
 export { createTinyChainClientAdapter };
